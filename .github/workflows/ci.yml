@@ -18,7 +18,10 @@ jobs:
           python-version: "3.11"
 
       - name: Compile the daemon (syntax check)
-        run: python -m py_compile fritztrack4u.py
+        run: python -m py_compile fritztrack4u.py lisa/fritzgps.py lisa/praesenz.py lisa/praesenz_lesen.py
+
+      - name: Presence logic tests
+        run: python -m unittest discover -s tests -v
 
       - name: Validate config.example.json is valid JSON
         run: |

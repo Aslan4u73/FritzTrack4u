@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+# FritzBox Personen-GPS v7.0 - Multi-Box Datensammler, Personen per MAC ODER Geraetename
+# (c) Lisa. Laeuft auf R2D2 als fritzgps.service. Nur lesend gegenueber den FritzBoxen.
+#
+# Neu in v7 (13.12.2026):
+#  - Zugangsdaten, Boxen und Personen stehen in fritzgps.local.json (nicht im Code).
+#  - Personen werden auch ueber den FritzBox-Geraetenamen erkannt (private, wechselnde
+#    WLAN-Adressen von iPhone/Android machten feste MAC-Listen nach Wochen falsch).
+#  - Zeitbasiertes Halten (abwesend_nach_s) statt 2 Zyklen: kein Flackern bei WLAN-Standby.
+#  - Schlanker Feed ~/fritzgps_praesenz.json (ohne MACs) + neue MQTT-Attribute
+#    (zuhause, seit, zuletzt_gesehen, gehalten, erkannt_ueber, signal_pct).
+#  - Probelauf: --trocken (ein Zyklus, kein MQTT, keine DB, keine www-Kopie, anonyme Ausgabe).
+# MQTT-Themen und HA-Entitaeten bleiben dieselben wie in v6.2.
+import argparse, datetime, hashlib, json, os, re, sqlite3, subprocess, sys, time
+import urllib.parse, urllib.request
+from collections import deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import praesenz as P  # noqa: E402
+
+VERSION = '7.0.0'
+HOME = os.path.expanduser('~')
+CFG = os.environ.get('FRITZGPS_CONFIG', os.path.join(HOME, 'fritzgps.local.json'))
+FP = os.path.join(HOME, 'fritzgps_fingerprints.json')
+DB = os.path.join(HOME, 'fritzgps_verlauf.db')
+DEBUG_JSON = os.path.join(HOME, 'fritzgps_debug.json')
+MESH_JSON = os.path.join(HOME, 'fritzgps_mesh_full.json')
+FEED_JSON = os.path.join(HOME, 'fritzgps_praesenz.json')
+HALTER_JSON = os.path.join(HOME, 'fritzgps_halter.json')
+WWW = '/var/lib/homeassistant/homeassistant/www/roentgen/'
+
+ETAGE_NR = P.ETAGE_NR
+# Dauergeraete (kein Gast) - Substrings im Geraetenamen
+DAUER_NAME = ['tv', 'telefunken', 'thermomix', 'blink', 'lwip', 'echo', 'alexa', 'drucker', 'printer', 'pc-', '-pc',
+              'laptop', 'desktop', 'nas', 'shelly', 'tasmota', 'esp', 'sonos', 'wiim', 'hue', 'bridge', 'kamera',
+              'camera', 'none', 'mac', 'r2d2', 'fb4040', 'fritz', 'vaillant', 'vailland', 'ebus', 'heiz',
+              'heating', 'wago', 'homematic', 'roborock', 'staubsauger', 'vacuum', 'waschmasch', 'spuelmasch', 'kuehl',
+              'fridge', 'rollo', 'jalousie', 'wallbox', 'smartmeter', 'zaehler', 'sensor', 'plug', 'steckdose',
+              'schalter', 'switch', 'relay', 'repeater', 'powerline', 'plc']
+
+T_NORMAL = 60; T_BEWEGUNG = 15; T_RUHE = 300; T_LIVE = 3; LIVE_DAUER = 60
+NAMEN_NEU_LADEN_S = 120  # auch Umbenennungen bekannter MACs mitbekommen
+
+C = {}  # Konfiguration aus fritzgps.local.json
+live_until = [0.0]; kalib_req = deque(maxlen=1)
+_sids = {}; _namecache = {}; _namecache_ts = [None]; _letzte_etage = {}
+_namen_aktuell = [False]
+_wlan_dienste = {}
+
+
+def lade_config(pfad=CFG):
+    c = json.load(open(pfad, encoding='utf-8'))
+    for k in ('fritzbox', 'boxen', 'personen'):
+        if k not in c:
+            raise SystemExit('fritzgps.local.json: Feld %r fehlt' % k)
+    c.setdefault('abwesend_nach_s', 600)
+    c.setdefault('master_ip', c['boxen'][0][1])
+    c.setdefault('www_kopie', True)
+    return c
+
+
+def http(url, data=None, timeout=15, tries=4):
+    h = {'Referer': url.split('/')[0] + '//' + url.split('/')[2] + '/', 'User-Agent': 'Mozilla/5.0'}
+    for _ in range(tries):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout).read()
+            if r:
+                return r
+        except Exception:
+            pass
+        time.sleep(2.0)
+    return None
+
+
+def login(ip):
+    fb = C['fritzbox']
+    x = http('http://' + ip + '/login_sid.lua')
+    if not x:
+        return None
+    ch = re.search(r'<Challenge>(.*?)</Challenge>', x.decode())
+    if not ch:
+        return None
+    ch = ch.group(1)
+    resp = ch + '-' + hashlib.md5((ch + '-' + fb['passwort']).encode('utf-16-le')).hexdigest()
+    out = http('http://' + ip + '/login_sid.lua?' + urllib.parse.urlencode({'username': fb['user'], 'response': resp}))
+    if not out:
+        return None
+    sid = re.search(r'<SID>(.*?)</SID>', out.decode())
+    if not sid or sid.group(1) == '0000000000000000':
+        return None
+    return sid.group(1)
+
+
+def get_sid(ip):
+    sid, ts = _sids.get(ip, (None, 0))
+    if sid and time.time() - ts < 900:
+        return sid
+    sid = login(ip)
+    if sid:
+        _sids[ip] = (sid, time.time())
+    return sid
+
+
+def tr064(ip, svc, ctrl, action, inner, timeout=12):
+    fb = C['fritzbox']
+    url = 'http://' + ip + ':49000' + ctrl
+    body = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:' + action + ' xmlns:u="' + svc
+            + '">' + inner + '</u:' + action + '></s:Body></s:Envelope>')
+    pm = urllib.request.HTTPPasswordMgrWithDefaultRealm(); pm.add_password(None, url, fb['user'], fb['passwort'])
+    op = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(pm))
+    req = urllib.request.Request(url, data=body.encode(), headers={
+        'Content-Type': 'text/xml; charset="utf-8"', 'SOAPAction': '"' + svc + '#' + action + '"'})
+    return op.open(req, timeout=timeout).read().decode()
+
+
+def box_geraete(ip):
+    """Geraete und Vollstaendigkeit getrennt: Teilantworten belegen nur Sichtungen."""
+    out = {}
+    erreicht = set()
+    vollstaendig = True
+    for w in ['1', '2', '3']:
+        svc = 'urn:dslforum-org:service:WLANConfiguration:' + w; ctrl = '/upnp/control/wlanconfig' + w
+        try:
+            tot = int(re.search(r'<NewTotalAssociations>(\d+)</', tr064(ip, svc, ctrl, 'GetTotalAssociations', '')).group(1))
+        except Exception:
+            continue
+        erreicht.add(w)
+        for i in range(tot):
+            try:
+                r2 = tr064(ip, svc, ctrl, 'GetGenericAssociatedDeviceInfo',
+                           '<NewAssociatedDeviceIndex>' + str(i) + '</NewAssociatedDeviceIndex>')
+                mac = re.search(r'<NewAssociatedDeviceMACAddress>(.*?)</', r2)
+                sig = re.search(r'<NewX_AVM-DE_SignalStrength>(-?\d+)</', r2)
+                if not mac or not mac.group(1).strip():
+                    vollstaendig = False
+                    continue
+                m = P.norm_mac(mac.group(1))
+                signal = int(sig.group(1)) if sig else None
+                if m not in out or (signal is not None and (out[m] is None or signal > out[m])):
+                    out[m] = signal
+            except Exception:
+                vollstaendig = False
+    # Nicht jede Box bietet alle drei Dienste an.
+    bekannt = _wlan_dienste.setdefault(ip, set())
+    bekannt.update(erreicht)
+    return out, bool(erreicht) and erreicht == bekannt and vollstaendig
+
+
+def box_etage(boxname):
+    for n, _ip, et in C['boxen']:
+        if n == boxname:
+            return et
+    return 'unbekannt'
+
+
+def sammle_alle():
+    boxen_ok = []; boxinfo = []
+    for name, ip, _etage in C['boxen']:
+        try:
+            # TR-064 authentifiziert sich selbst, die Web-SID gilt nur fuer netDev.
+            g, komplett = box_geraete(ip)
+            if komplett:
+                boxen_ok.append(name)
+            else:
+                print('WLAN-Messung unvollstaendig:', name, flush=True)
+            if komplett or g:
+                boxinfo.append((name, g))
+        except Exception as e:
+            print('Box-Fehler:', name, type(e).__name__, flush=True)
+    return boxen_ok, boxinfo
+
+
+def refresh_namecache():
+    """MAC -> Geraetename aus der Heimnetz-Liste der Master-Box (netDev, nur lesend)."""
+    _namecache_ts[0] = time.monotonic()
+    ip = C['master_ip']
+    try:
+        sid = get_sid(ip)
+        if not sid:
+            raise ValueError('Keine SID')
+        j = json.loads(http('http://' + ip + '/data.lua',
+                            urllib.parse.urlencode({'sid': sid, 'page': 'netDev', 'xhrId': 'all'}).encode()).decode())
+        neu = {}
+        for dv in j['data'].get('passive', []) + j['data']['active']:
+            m = P.norm_mac(dv.get('mac'))
+            if m:
+                name = dv.get('name')
+                neu[m] = name if isinstance(name, str) and name.strip() else '?'
+        _namecache.clear()
+        _namecache.update(neu)
+        return True
+    except Exception as e:
+        _sids.pop(ip, None)
+        print('Namensliste nicht aktualisiert:', type(e).__name__, flush=True)
+        return False
+
+
+def fremd_name(mac):
+    return _namecache.get(mac.upper(), mac[-8:])
+
+
+def ist_gast(mac):
+    nm = fremd_name(mac).lower()
+    return not any(d in nm for d in DAUER_NAME)
+
+
+def load_fp():
+    try:
+        with open(FP, encoding='utf-8') as f:
+            fp = json.load(f)
+        for raeume in fp.values():
+            for d in raeume.values():
+                if d.get('box') is not None and not isinstance(d['box'], str):
+                    raise ValueError('Ungueltige Box')
+                for sig in [d.get('sig'), *(d.get('vektor') or {}).values()]:
+                    if sig is not None and type(sig) not in (int, float):
+                        raise ValueError('Ungueltiges Signal')
+        return fp
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError, RecursionError) as e:
+        print('Fingerprints unlesbar, nur Etage:', type(e).__name__, flush=True)
+        return None  # defekte Datei bei Kalibrierung nicht ueberschreiben
+
+
+def vektor_distanz(fp_vektor, live_vektor):
+    shared = [b for b in fp_vektor if b in live_vektor and fp_vektor[b] is not None and live_vektor[b] is not None]
+    if not shared:
+        return None
+    summe = sum(abs(fp_vektor[b] - live_vektor[b]) for b in shared)
+    fehlend = [b for b in fp_vektor if b not in live_vektor]
+    return (summe / len(shared)) + len(fehlend) * 8
+
+
+def position(name, boxsig, fp):
+    if not boxsig:
+        return {'anwesend': False, 'raum': 'Abwesend', 'etage': '-', 'etage_nr': -1, 'box': None, 'signal': None, 'vektor': {}}
+    box, sig = max(boxsig.items(), key=lambda x: (x[1] if x[1] is not None else -999))
+    etage = box_etage(box)
+    raum = etage
+    cands = []
+    for r, d in fp.get(name, {}).items():
+        fpv = d.get('vektor') or ({d.get('box'): d.get('sig')} if d.get('box') else {})
+        dist = vektor_distanz(fpv, boxsig)
+        if dist is not None:
+            cands.append((r, dist))
+    if cands:
+        bm = min(cands, key=lambda x: x[1])
+        if bm[1] <= 18:
+            raum = bm[0]
+    return {'anwesend': True, 'raum': raum, 'etage': etage, 'etage_nr': ETAGE_NR.get(etage, -1), 'box': box,
+            'signal': sig, 'vektor': boxsig}
+
+
+def db_init():
+    c = sqlite3.connect(DB)
+    c.execute("CREATE TABLE IF NOT EXISTS verlauf(ts INTEGER, person TEXT, anwesend INTEGER, raum TEXT, etage TEXT, beste_box TEXT, signal INTEGER, vektor TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS gaeste(ts INTEGER, mac TEXT, name TEXT, etage TEXT, box TEXT, signal INTEGER)")
+    c.commit(); c.close()
+
+
+def db_write(table, rows):
+    try:
+        c = sqlite3.connect(DB)
+        if table == 'verlauf':
+            c.executemany('INSERT INTO verlauf VALUES(?,?,?,?,?,?,?,?)', rows)
+        else:
+            c.executemany('INSERT INTO gaeste VALUES(?,?,?,?,?,?)', rows)
+        c.commit(); c.close()
+    except Exception as e:
+        print('DB-Fehler:', str(e)[:60], flush=True)
+
+
+AUFBEWAHRUNG_TAGE = 60
+
+
+def cleanup_alt():
+    try:
+        grenze = int(time.time()) - AUFBEWAHRUNG_TAGE * 86400
+        c = sqlite3.connect(DB)
+        c.execute('DELETE FROM verlauf WHERE ts<?', (grenze,))
+        c.execute('DELETE FROM gaeste WHERE ts<?', (grenze,))
+        c.commit()
+        try:
+            c.execute('VACUUM')
+        except Exception:
+            pass
+        c.close()
+    except Exception as e:
+        print('Cleanup-Fehler:', str(e)[:60], flush=True)
+
+
+def mqtt_discovery(cl, personen):
+    dev = {'identifiers': ['fritzgps'], 'name': 'FritzBox Personen-GPS', 'manufacturer': 'Lisa'}
+    for p in personen:
+        cl.publish('homeassistant/sensor/fritzgps_' + p.id + '/config', json.dumps({
+            'name': 'Position ' + p.name, 'unique_id': 'fritzgps_' + p.id,
+            'state_topic': 'fritzgps/' + p.id + '/raum', 'json_attributes_topic': 'fritzgps/' + p.id + '/attr',
+            'icon': 'mdi:map-marker-account', 'device': dev}), retain=True)
+    cl.publish('homeassistant/button/fritzgps_live/config', json.dumps({
+        'name': 'GPS Live verfolgen', 'unique_id': 'fritzgps_live', 'icon': 'mdi:radar',
+        'command_topic': 'fritzgps/cmd/live', 'payload_press': 'go', 'device': dev}), retain=True)
+    cl.publish('homeassistant/sensor/fritzgps_gaeste/config', json.dumps({
+        'name': 'Gaeste im Haus', 'unique_id': 'fritzgps_gaeste',
+        'state_topic': 'fritzgps/gaeste/anzahl', 'json_attributes_topic': 'fritzgps/gaeste/attr',
+        'icon': 'mdi:account-question', 'device': dev}), retain=True)
+
+
+def _www(quelle, ziel):
+    if C.get('www_kopie'):
+        subprocess.run(['sudo', '-n', 'cp', quelle, WWW + ziel], capture_output=True, timeout=8, check=True)
+
+
+def schreibe_json_atomar(pfad, daten, indent=None):
+    tmp = pfad + '.' + os.urandom(8).hex() + '.tmp'
+    f = open(tmp, 'x', encoding='utf-8')
+    try:
+        with f:
+            json.dump(daten, f, ensure_ascii=False, indent=indent, allow_nan=False)
+        os.replace(tmp, pfad)
+    except (OSError, ValueError, TypeError, RecursionError):
+        os.unlink(tmp)
+        raise
+
+
+def _personname_je_mac(personen):
+    """MAC -> Personname fuer Debug/Mesh-Ansicht (MAC-Liste + per Name erkannte MACs)."""
+    out = {}
+    for p in personen:
+        for m in p.macs:
+            out[m] = p.name
+    for m, n in _namecache.items():
+        pp, _ = P.finde_person(m, n, personen)
+        if pp:
+            out[m] = pp.name
+    return out
+
+
+def schreibe_mesh_full(boxinfo, personen):
+    try:
+        jetzt = time.time(); namen = _personname_je_mac(personen)
+        bi = dict(boxinfo); boxen = []
+        for bname, bip, betage in C['boxen']:
+            roh = bi.get(bname); geraete = []
+            if roh:
+                for mac, sig in sorted(roh.items(), key=lambda kv: -(kv[1] if kv[1] is not None else -999)):
+                    nm = namen.get(mac, '')
+                    geraete.append({'mac': mac, 'name': nm, 'bekannt': bool(nm), 'signal': sig if sig is not None else 0})
+            boxen.append({'name': bname, 'ip': bip, 'etage': betage, 'geantwortet': roh is not None,
+                          'anzahl': len(geraete), 'geraete': geraete})
+        cross = {}
+        for bn, sm in boxinfo:
+            for mac, sig in sm.items():
+                cross.setdefault(mac, {})[bn] = sig if sig is not None else 0
+        mehrfach = [{'mac': m, 'name': namen.get(m, ''), 'boxen': b, 'anzahl': len(b)} for m, b in cross.items() if len(b) >= 2]
+        mehrfach.sort(key=lambda x: -x['anzahl'])
+        schreibe_json_atomar(MESH_JSON, {'timestamp': jetzt, 'timestamp_iso': datetime.datetime.fromtimestamp(jetzt).isoformat(timespec='seconds'),
+                                         'boxen': boxen, 'mehrfach_gesehen': mehrfach, 'geraete_gesamt': sum(b['anzahl'] for b in boxen)})
+        _www(MESH_JSON, 'mesh_full.json')
+    except Exception as e:
+        print('[mesh-full]', str(e)[:80], flush=True)
+
+
+def schreibe_debug(boxinfo, boxen_ok, person_rows, dauer, personen):
+    try:
+        jetzt = time.time(); namen = _personname_je_mac(personen)
+        bi = dict(boxinfo); boxen_dbg = []
+        for bname, bip, betage in C['boxen']:
+            roh = bi.get(bname); gers = []
+            if roh:
+                for mac, sig in sorted(roh.items(), key=lambda kv: -(kv[1] if kv[1] is not None else -999)):
+                    gers.append({'mac': mac, 'name': namen.get(mac, ''), 'signal': sig if sig is not None else 0})
+            boxen_dbg.append({'name': bname, 'ip': bip, 'etage': betage, 'geantwortet': roh is not None, 'gesehen': len(gers), 'geraete': gers})
+        pers_dbg = []
+        for r in person_rows:
+            try:
+                vek = json.loads(r[7]) if r[7] else {}
+            except Exception:
+                vek = {}
+            pers_dbg.append({'person': r[1], 'anwesend': bool(r[2]), 'raum': r[3], 'etage': r[4], 'beste_box': r[5],
+                             'signal': r[6], 'vektor': vek, 'box_anzahl': len(vek)})
+        schreibe_json_atomar(DEBUG_JSON, {'timestamp': jetzt, 'timestamp_iso': datetime.datetime.fromtimestamp(jetzt).isoformat(timespec='seconds'),
+                                          'version': VERSION, 'zyklus_dauer_s': round(float(dauer), 2), 'boxen_konfiguriert': len(C['boxen']),
+                                          'boxen_ok': len(boxen_ok), 'boxen': boxen_dbg, 'personen': pers_dbg})
+        _www(DEBUG_JSON, 'debug.json')
+    except Exception as e:
+        print('[debug-json]', str(e)[:80], flush=True)
+
+
+def ein_zyklus(personen, halter, fp, jetzt=None):
+    """Sammeln + Zuordnen + Halten. -> (boxen_ok, boxinfo, status{pid: pos})."""
+    boxen_ok, boxinfo = sammle_alle()
+    if _namecache_ts[0] is None or time.monotonic() - _namecache_ts[0] >= NAMEN_NEU_LADEN_S:
+        _namen_aktuell[0] = refresh_namecache()
+    treffer = P.zuordnen(boxinfo, _namecache if _namen_aktuell[0] else {}, personen)
+    jetzt = time.time() if jetzt is None else jetzt
+    status = {}
+    for p in personen:
+        t = treffer.get(p.id)
+        pos = position(p.name, t['vektor'] if t else {}, fp or {})
+        pos['erkannt_ueber'] = t['ueber'] if t else None
+        if not t and p.namen and not _namen_aktuell[0]:
+            # Eine fehlende Namensliste belegt weder Sichtung noch Abwesenheit.
+            status[p.id] = halter.ohne_messung(p.id, pos, jetzt)
+        else:
+            status[p.id] = halter.schritt(p.id, pos, jetzt, boxen_ok)
+    return boxen_ok, boxinfo, status, treffer
+
+
+def trocken():
+    """Ein Zyklus ohne MQTT/DB/www. Ausgabe nur anonym (Zaehlungen, Person-Nummern)."""
+    personen = P.lade_personen(C['personen'])
+    t0 = time.monotonic()
+    boxen_ok, boxinfo, status, treffer = ein_zyklus(personen, P.Halter(C['abwesend_nach_s']), load_fp())
+    print('version', VERSION, '| boxen_ok', len(boxen_ok), '/', len(C['boxen']), '| wlan_geraete',
+          sum(len(g) for _b, g in boxinfo), '| namen_bekannt', len(_namecache), '| dauer_s', round(time.monotonic() - t0, 1))
+    for i, p in enumerate(personen, 1):
+        s = status[p.id]
+        print(' P%d zuhause=%s stockwerk=%s ueber=%s' % (i, s['zuhause'], s.get('etage'), s.get('erkannt_ueber')))
+    feed = P.feed(personen, status, C['boxen'], boxen_ok, T_NORMAL)
+    print('feed_bytes', len(json.dumps(feed)), '| zuhause_anzahl', feed['zuhause_anzahl'])
+
+
+def main():
+    import paho.mqtt.client as mqtt
+    personen = P.lade_personen(C['personen'])
+    halter = P.Halter(C['abwesend_nach_s'])
+    try:
+        with open(HALTER_JSON, encoding='utf-8') as f:
+            halter.laden(json.load(f), jetzt=time.time())
+    except FileNotFoundError:
+        print('Noch kein gespeicherter Halter-Stand', flush=True)
+    except (OSError, ValueError, RecursionError) as e:
+        print('Halter-Lesefehler:', type(e).__name__, flush=True)
+    db_bereit = False
+    mq = C['mqtt']
+    cl = mqtt.Client(client_id='fritzgps61')
+    cl.username_pw_set(mq['user'], mq['passwort'])
+
+    def on_msg(c, u, m):
+        if m.topic == 'fritzgps/cmd/live':
+            live_until[0] = time.time() + LIVE_DAUER; print('LIVE', flush=True)
+        elif m.topic == 'fritzgps/cmd/kalib':
+            try:
+                p = m.payload.decode().strip()
+                info = json.loads(p)
+            except json.JSONDecodeError:
+                info = p  # auch Klartext-Raumnamen unterstuetzen
+            except (ValueError, RecursionError):
+                print('Ungueltige Kalibrierungsnachricht', flush=True)
+                return
+            if isinstance(info, str):
+                info = {'raum': info}
+            if not isinstance(info, dict) or not isinstance(info.get('raum'), str) or not info['raum'].strip():
+                print('Ungueltiger Kalibrierungsraum', flush=True)
+                return
+            kalib_req.append(info)
+
+    def on_connect(c, u, flags, rc, properties=None):
+        if rc != 0:
+            print('MQTT-Verbindung abgelehnt:', rc, flush=True)
+            return
+        c.subscribe('fritzgps/cmd/live'); c.subscribe('fritzgps/cmd/kalib')
+        mqtt_discovery(c, personen)
+
+    cl.on_message = on_msg
+    cl.on_connect = on_connect
+    cl.on_connect_fail = lambda c, u: print('MQTT nicht erreichbar', flush=True)
+    cl.connect_async(mq['host'], mq.get('port', 1883), 60)
+    cl.loop_start()
+    print('FritzGPS v%s gestartet, %d Personen, %d Boxen' % (VERSION, len(personen), len(C['boxen'])), flush=True)
+    runde = 0; dt = T_NORMAL
+    while True:
+        try:
+            runde += 1
+            if not db_bereit:
+                try:
+                    db_init()
+                    db_bereit = True
+                except sqlite3.Error as e:
+                    print('DB-Startfehler:', str(e)[:60], flush=True)
+            if db_bereit and runde % 500 == 1:
+                cleanup_alt()
+            _t0 = time.monotonic()
+            fp = load_fp()
+            boxen_ok, boxinfo, status, treffer = ein_zyklus(personen, halter, fp)
+            info = kalib_req.popleft() if kalib_req else None
+            if info and fp is not None:
+                raum = info['raum']; welches = info.get('geraet')
+                aufg = {}
+                for p in personen:
+                    if welches and p.name.lower() != str(welches).lower():
+                        continue
+                    bs = (treffer.get(p.id) or {}).get('vektor') or {}
+                    if bs:
+                        bb = max(bs.items(), key=lambda x: (x[1] if x[1] is not None else -999))
+                        fp.setdefault(p.name, {})[raum] = {'box': bb[0], 'sig': bb[1], 'vektor': bs, 'ts': int(time.time())}
+                        aufg[p.name] = {'box': bb[0], 'sig': bb[1]}
+                try:
+                    schreibe_json_atomar(FP, fp, indent=1)
+                except (OSError, ValueError) as e:
+                    print('Kalibrierung nicht gespeichert:', type(e).__name__, flush=True)
+                else:
+                    print('KALIBRIERT', raum, ':', aufg, flush=True)
+                    cl.publish('fritzgps/kalib/result', json.dumps({'raum': raum, 'aufgenommen': aufg, 'ts': int(time.time())}), retain=True)
+            bewegung = False; rows = []; now = int(time.time())
+            for p in personen:
+                pos = status[p.id]
+                cl.publish('fritzgps/' + p.id + '/raum', pos['raum'], retain=True)
+                cl.publish('fritzgps/' + p.id + '/attr', json.dumps({
+                    'anwesend': pos['anwesend'], 'zuhause': pos['zuhause'], 'etage': pos['etage'], 'etage_nr': pos['etage_nr'],
+                    'dbm': pos['signal'], 'signal_pct': pos['signal'], 'raum': pos['raum'], 'box': pos['box'],
+                    'vektor': pos['vektor'], 'boxen_befragt': boxen_ok, 'gehalten': pos['gehalten'],
+                    'erkannt_ueber': pos.get('erkannt_ueber'), 'seit': pos['seit'], 'zuletzt_gesehen': pos['zuletzt_gesehen'],
+                    'art': p.art, 'version': VERSION}), retain=True)
+                rows.append((now, p.name, 1 if pos['anwesend'] else 0, pos['raum'], pos['etage'], pos['box'], pos['signal'], json.dumps(pos['vektor'])))
+                if pos['anwesend'] and _letzte_etage.get(p.id) != pos['etage_nr']:
+                    bewegung = True
+                _letzte_etage[p.id] = pos['etage_nr'] if pos['anwesend'] else None
+            if db_bereit:
+                db_write('verlauf', rows)
+            schreibe_debug(boxinfo, boxen_ok, rows, time.monotonic() - _t0, personen)
+            schreibe_mesh_full(boxinfo, personen)
+            gaeste = []
+            try:
+                person_macs = {m for t in treffer.values() for m in t['macs']}
+                fremde = {}
+                for bn, g in boxinfo:
+                    for mac, sig in g.items():
+                        if mac not in person_macs:
+                            fremde.setdefault(mac, {})[bn] = sig
+                grows = []
+                for mac, bs in fremde.items():
+                    if not bs or not ist_gast(mac):
+                        continue
+                    bb = max(bs.items(), key=lambda x: (x[1] if x[1] is not None else -999))
+                    et = box_etage(bb[0])
+                    gaeste.append({'name': fremd_name(mac), 'mac': mac, 'etage': et, 'box': bb[0], 'signal': bb[1]})
+                    grows.append((now, mac, fremd_name(mac), et, bb[0], bb[1]))
+                if boxen_ok and _namen_aktuell[0]:
+                    cl.publish('fritzgps/gaeste/anzahl', str(len(gaeste)), retain=True)
+                    cl.publish('fritzgps/gaeste/attr', json.dumps({'gaeste': gaeste, 'liste': [g['name'] for g in gaeste]}), retain=True)
+                    if grows and db_bereit:
+                        db_write('gaeste', grows)
+            except Exception as ge:
+                print('Gaeste-Fehler:', str(ge)[:60], flush=True)
+            anwesend = [p.id for p in personen if status[p.id]['zuhause']]
+            if time.time() < live_until[0]:
+                dt = T_LIVE
+            elif bewegung:
+                dt = T_BEWEGUNG
+            elif anwesend:
+                dt = T_NORMAL
+            else:
+                dt = T_RUHE
+            try:
+                schreibe_json_atomar(HALTER_JSON, halter.speichern())
+            except (OSError, ValueError) as e:
+                print('Halter-Schreibfehler:', type(e).__name__, flush=True)
+            anzahl = len(gaeste) if boxen_ok and _namen_aktuell[0] else None
+            schreibe_json_atomar(FEED_JSON, P.feed(personen, status, C['boxen'], boxen_ok, dt, anzahl))
+            print(time.strftime('%H:%M:%S'), 'boxen=' + str(len(boxen_ok)), 'zuhause=' + str(len(anwesend)),
+                  'gaeste=' + str(anzahl), 'LIVE' if time.time() < live_until[0] else ('bewegung' if bewegung else 'normal'), flush=True)
+        except Exception as e:
+            print('Fehler:', str(e)[:100], flush=True); dt = T_NORMAL
+        time.sleep(dt)
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description='FritzBox Personen-GPS v' + VERSION)
+    ap.add_argument('--trocken', action='store_true', help='ein Zyklus ohne MQTT/DB/www, anonyme Ausgabe')
+    ap.add_argument('--config', default=CFG)
+    a = ap.parse_args()
+    C.update(lade_config(a.config))
+    trocken() if a.trocken else main()

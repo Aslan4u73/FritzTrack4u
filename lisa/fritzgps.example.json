@@ -1,0 +1,18 @@
+{
+  "_hinweis": "Vorlage. Echte Datei: ~/fritzgps.local.json auf R2D2, Rechte 600, nie ins Git.",
+  "fritzbox": {"user": "BENUTZER", "passwort": "PASSWORT"},
+  "mqtt": {"host": "127.0.0.1", "port": 1883, "user": "BENUTZER", "passwort": "PASSWORT"},
+  "master_ip": "192.168.178.1",
+  "boxen": [
+    ["Master", "192.168.178.1", "Keller"],
+    ["Kamin", "192.168.178.2", "Erdgeschoss"],
+    ["Oben", "192.168.178.3", "1. Etage"],
+    ["Dach", "192.168.178.4", "2. Etage"]
+  ],
+  "personen": [
+    {"id": "anna", "name": "Anna", "macs": ["02:00:00:00:00:01"], "namen": ["iPhone von Anna"]},
+    {"id": "ben", "name": "Ben", "macs": [], "namen": ["Galaxy-Ben"]}
+  ],
+  "abwesend_nach_s": 600,
+  "www_kopie": true
+}

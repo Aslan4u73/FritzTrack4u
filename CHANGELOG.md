@@ -10,6 +10,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Guided calibration UI (record room fingerprints by button press)
 - 2-minute presence buffer (bridge short iPhone Wi-Fi standby gaps)
 
+## [0.2.0] - 2026-12-13
+### Added
+- `lisa/fritzgps.py` v7.0.0: the presence daemon that actually runs on the LISA home server, now in the repo
+  (credentials, boxes and people moved to a local `fritzgps.local.json`, never committed).
+- `lisa/praesenz.py`: pure presence logic - person match by MAC **or** FritzBox device name
+  (survives private/rotating Wi-Fi addresses), time-based hold (`abwesend_nach_s`, default 600 s),
+  box outage is not "everyone left", restart-safe hold state, slim feed without MAC/IP.
+- `lisa/praesenz_lesen.py`: board-side reader, Home Assistant `/api/states` -> feed `fritztrack4u.praesenz/1`.
+- `tests/test_praesenz.py` (stdlib unittest), run in CI.
+- `SCHNITTSTELLE-BOARD.md` (feed fields, cadence, source), `BEFUND-2026-12-13.md` (measured state).
+
+### Fixed
+- People falsely reported "away" after their phone switched to a private Wi-Fi address (3 of 5 since 2026-12-02).
+- Presence flapping after 2 missed polls (~2 min) when a phone's Wi-Fi sleeps.
+
 ## [0.1.0] - 2026-06-13
 First public release. Config-driven, anonymized, scales from 1 to N boxes.
 
