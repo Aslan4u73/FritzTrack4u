@@ -12,7 +12,7 @@
 #  - Probelauf: --trocken (ein Zyklus, kein MQTT, keine DB, keine www-Kopie, anonyme Ausgabe).
 # MQTT-Themen und HA-Entitaeten bleiben dieselben wie in v6.2.
 import argparse, datetime, hashlib, json, os, re, signal, sqlite3, subprocess, sys, threading, time
-import urllib.parse, urllib.request
+import urllib.error, urllib.parse, urllib.request
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +46,7 @@ NAMEN_NEU_LADEN_S = 120  # auch Umbenennungen bekannter MACs mitbekommen
 C = {}  # Konfiguration aus fritzgps.local.json
 live_until = [0.0]; kalib_req = deque(maxlen=1)
 _sids = {}; _namecache = {}; _namecache_ts = [None]; _letzte_etage = {}
+_sid_lock = threading.Lock()
 _namen_aktuell = [False]
 _wlan_dienste = {}
 
@@ -69,20 +70,28 @@ def lade_config(pfad=CFG):
 
 def http(url, data=None, timeout=15, tries=4):
     h = {'Referer': url.split('/')[0] + '//' + url.split('/')[2] + '/', 'User-Agent': 'Mozilla/5.0'}
-    for _ in range(tries):
+    for versuch in range(tries):
         try:
-            r = urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout).read()
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout) as antwort:
+                r = antwort.read()
             if r:
                 return r
-        except Exception:
-            pass
-        time.sleep(2.0)
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (401, 403):
+                return None
+        except OSError:
+            if versuch + 1 == tries:
+                return None
+        if versuch + 1 < tries:
+            time.sleep(2.0)
     return None
 
 
-def login(ip):
+def login(ip, *, kurz=False):
     fb = C['fritzbox']
-    x = http('http://' + ip + '/login_sid.lua')
+    optionen = {'tries': 1, 'timeout': 2} if kurz else {}
+    x = http('http://' + ip + '/login_sid.lua', **optionen)
     if not x:
         return None
     ch = re.search(r'<Challenge>(.*?)</Challenge>', x.decode())
@@ -90,7 +99,8 @@ def login(ip):
         return None
     ch = ch.group(1)
     resp = ch + '-' + hashlib.md5((ch + '-' + fb['passwort']).encode('utf-16-le')).hexdigest()
-    out = http('http://' + ip + '/login_sid.lua?' + urllib.parse.urlencode({'username': fb['user'], 'response': resp}))
+    out = http('http://' + ip + '/login_sid.lua?' + urllib.parse.urlencode(
+        {'username': fb['user'], 'response': resp}), **optionen)
     if not out:
         return None
     sid = re.search(r'<SID>(.*?)</SID>', out.decode())
@@ -99,14 +109,26 @@ def login(ip):
     return sid.group(1)
 
 
-def get_sid(ip):
-    sid, ts = _sids.get(ip, (None, 0))
-    if sid and time.time() - ts < 900:
-        return sid
-    sid = login(ip)
-    if sid:
-        _sids[ip] = (sid, time.time())
-    return sid
+def get_sid(ip, *, kurz=False):
+    with _sid_lock:
+        sid, ts = _sids.get(ip, (None, 0))
+        if sid and time.monotonic() - ts < 900:
+            return sid
+    # Keine Sperre ueber langsame Anmeldungen im Hauptthread hinweg halten.
+    neu = login(ip, kurz=kurz)
+    with _sid_lock:
+        aktuell, seit = _sids.get(ip, (None, 0))
+        if aktuell and seit != ts and time.monotonic() - seit < 900:
+            return aktuell
+        if neu:
+            _sids[ip] = (neu, time.monotonic())
+        return neu
+
+
+def _sid_verwerfen(ip, sid):
+    with _sid_lock:
+        if _sids.get(ip, (None,))[0] == sid:
+            _sids.pop(ip, None)
 
 
 def tr064(ip, svc, ctrl, action, inner, timeout=12):
@@ -184,13 +206,9 @@ def refresh_namecache():
     _namecache_ts[0] = time.monotonic()
     ip = C['master_ip']
     try:
-        sid = get_sid(ip)
-        if not sid:
-            raise ValueError('Keine SID')
-        j = json.loads(http('http://' + ip + '/data.lua',
-                            urllib.parse.urlencode({'sid': sid, 'page': 'netDev', 'xhrId': 'all'}).encode()).decode())
+        dev = _data_lua(ip, 'netDev')
         neu = {}
-        for dv in j['data'].get('passive', []) + j['data']['active']:
+        for dv in dev.get('passive', []) + dev['active']:
             m = P.norm_mac(dv.get('mac'))
             if m:
                 name = dv.get('name')
@@ -199,22 +217,30 @@ def refresh_namecache():
         _namecache.update(neu)
         return True
     except Exception as e:
-        _sids.pop(ip, None)
         print('Namensliste nicht aktualisiert:', type(e).__name__, flush=True)
         return False
 
 
 def _data_lua(ip, page, extra=None):
-    sid = get_sid(ip)
+    kurz = page == 'ecoStat'
+    sid = get_sid(ip, kurz=kurz)
     if not sid:
         raise ValueError('Keine SID')
     q = {'sid': sid, 'page': page, 'xhrId': 'all'}
     q.update(extra or {})
-    return json.loads(http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode()).decode())['data']
+    optionen = {'tries': 1, 'timeout': 2} if kurz else {}
+    try:
+        roh = http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode(), **optionen)
+        if not roh:
+            raise ValueError('Keine Antwort von data.lua')
+        return json.loads(roh)['data']
+    except (ValueError, KeyError, TypeError, OSError):
+        _sid_verwerfen(ip, sid)
+        raise
 
 
 class Mitschnitt:
-    """Dauer-Mitschnitt der LAN-Bruecke der Master-Box, nur Paketkoepfe (snaplen), nur Zaehler.
+    """Dauer-Mitschnitt der LAN-Bruecke der Master-Box, nur Zaehler speichern.
 
     Murats Ja 13.12.2026 ("ja bau das ein"). Abschalten: netz_mitschnitt.aktiv=false.
     Waechter: FritzBox-CPU ueber cpu_max zweimal in Folge -> 30 Min Pause.
@@ -224,11 +250,14 @@ class Mitschnitt:
         self.cfg = cfg
         self.z = NZ.Zaehler()
         self.halt = threading.Event()
-        self.pause_bis = 0.0
-        self.letztes_paket = 0.0
+        self.pause_bis = 0.0  # ausschliesslich monotone Zeit
+        self.letztes_paket = None
         self.hoch = 0
-        self._resp = None
-        self._sid = None
+        self._zustand = threading.Lock()
+        self._thread = None
+        self._stop_offen = None
+        self._bereit_ab = None
+        self.ausgelassen = 0
 
     def _urls(self, sid):
         ip, iface = C['master_ip'], self.cfg['schnittstelle']
@@ -237,83 +266,185 @@ class Mitschnitt:
         stop = urllib.parse.urlencode({'capture': 'Stop', 'sid': sid, 'ifaceorminor': iface})
         return ('http://%s/cgi-bin/capture_notimeout?%s' % (ip, q), 'http://%s/cgi-bin/capture_notimeout?%s' % (ip, stop))
 
+    def start(self):
+        with self._zustand:
+            if self._thread is None and not self.halt.is_set():
+                self._thread = threading.Thread(target=self._schleife, name='mitschnitt', daemon=True)
+                self._thread.start()
+
     def stoppen(self):
-        sid = self._sid
-        if sid:
+        """Endgueltiger Stopp. Nur der Leser besitzt und schliesst den HTTP-Stream."""
+        self.halt.set()
+        with self._zustand:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=15)
+            if thread.is_alive():
+                raise RuntimeError('Mitschnitt-Thread haengt, Box-Stopp unbestaetigt')
+        if self._stop_offen is not None:
+            raise RuntimeError('Mitschnitt-Stopp auf der FritzBox unbestaetigt')
+
+    def _box_stoppen(self):
+        """Auch nach abgelaufener Sitzung einmal mit neuer SID stoppen."""
+        ip = C['master_ip']
+        sid = self._stop_offen
+        for versuch in range(2):
             try:
-                urllib.request.urlopen(self._urls(sid)[1], timeout=8).read()
-            except Exception:
-                pass
-        r = self._resp
-        if r is not None:
+                if not sid:
+                    sid = get_sid(ip, kurz=True)
+                    if not sid:
+                        raise ValueError('Keine SID fuer Stopp')
+                r = urllib.request.urlopen(self._urls(sid)[1], timeout=2)
+                try:
+                    antwort = r.read(4096).lower()
+                    if b'login' in antwort or b'error' in antwort or b'fehler' in antwort:
+                        raise ValueError('Stop nicht bestaetigt')
+                finally:
+                    r.close()
+                self._stop_offen = None
+                return
+            except Exception as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+                _sid_verwerfen(ip, sid)
+                sid = None
+                print('Mitschnitt-Stopp fehlgeschlagen, Versuch', versuch + 1, type(e).__name__, flush=True)
+        raise RuntimeError('Box-Stopp unbestaetigt')
+
+    def _aktiv(self):
+        return not self.halt.is_set() and time.monotonic() >= self.pause_bis
+
+    def _messluecke(self):
+        # Erst das naechste ganze 5-s-Fenster ist belastbar.
+        with self._zustand:
+            self.letztes_paket = None
+            jetzt = time.time()
+            takt = self.z.fenster_s
+            ab = jetzt - jetzt % takt + takt
+            self.z.neustart(ab)
+            self._bereit_ab = time.monotonic() + (ab - jetzt) + takt
+
+    def _lesen(self, r):
+        # read1 wartet nicht auf einen vollen 64-KiB-Block. Kurzer Socket-
+        # Timeout begrenzt die Stoppzeit auch bei stiller Box.
+        lesen = getattr(r, 'read1', r.read)
+        leser = NZ.PcapLeser(self.z)
+        self._messluecke()
+        # Bis zu 3/4 eines Kerns fuer den Parser, 100 ms Reserve fuer Spitzen.
+        # Wartezeit auf andere Threads kostet kein CPU-Budget. Bei Ueberlast
+        # weiter abholen, keine Warteschlange aufbauen.
+        budget = 0.1
+        vorher = time.monotonic()
+        warnen_ab = 0
+        gestartet = False
+        while self._aktiv():
+            block = lesen(65536)
+            if not block:
+                raise EOFError('Stream beendet')
+            beginn = time.monotonic()
+            budget = max(-0.1, min(0.1, budget + 0.75 * (beginn - vorher)))
+            vorher = beginn
+            auslassen = budget <= 0
+            cpu = time.thread_time()
+            anzahl = leser.futter(block, auslassen=auslassen)
+            budget -= time.thread_time() - cpu
+            ende = time.monotonic()
+            if not anzahl:
+                continue
+            if auslassen:
+                self.ausgelassen += anzahl
+                self._messluecke()
+                if ende >= warnen_ab:
+                    print('Mitschnitt ueberlastet, Pakete ausgelassen gesamt:', self.ausgelassen, flush=True)
+                    warnen_ab = ende + 30
+                continue
+            if not gestartet:
+                print('Mitschnitt laeuft', flush=True)
+                gestartet = True
+            with self._zustand:
+                self.letztes_paket = ende
+
+    def _stream(self):
+        ip = C['master_ip']
+        sid = get_sid(ip, kurz=True)
+        if not sid:
+            raise ValueError('Keine SID')
+        if not self._aktiv():
+            return
+        req = urllib.request.Request(self._urls(sid)[0], headers={'User-Agent': 'lisa-netzzaehler'})
+        # Ab hier kann die Box auch dann mitschneiden, wenn die Startantwort fehlt.
+        self._stop_offen = sid
+        try:
+            r = urllib.request.urlopen(req, timeout=2)
             try:
+                self._lesen(r)
+            finally:
                 r.close()
-            except Exception:
-                pass
+        except Exception as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
+            # HTML statt pcap, EOF und 403 koennen auch vor dem Cache-Ablauf auftreten.
+            _sid_verwerfen(ip, sid)
+            raise
+        finally:
+            with self._zustand:
+                self.letztes_paket = None
+                self._bereit_ab = None
+            self._box_stoppen()
 
     def _schleife(self):
         while not self.halt.is_set():
-            if time.time() < self.pause_bis:
-                self.halt.wait(10)
-                continue
             try:
-                sid = get_sid(C['master_ip'])
-                if not sid:
-                    raise ValueError('Keine SID')
-                self._sid = sid
-                leser = NZ.PcapLeser(self.z)
-                self._resp = urllib.request.urlopen(urllib.request.Request(
-                    self._urls(sid)[0], headers={'User-Agent': 'lisa-netzzaehler'}), timeout=30)
-                print('Mitschnitt laeuft', flush=True)
-                while not self.halt.is_set() and time.time() >= self.pause_bis:
-                    b = self._resp.read(65536)
-                    if not b:
-                        raise ValueError('Stream beendet')
-                    leser.futter(b)
-                    self.letztes_paket = time.time()
+                # Die CPU-Pause sperrt Starts, aber keinen ausstehenden Stopp.
+                if self._stop_offen is not None:
+                    self._box_stoppen()
+                rest = self.pause_bis - time.monotonic()
+                if rest > 0:
+                    self.halt.wait(rest)
+                elif not self.halt.is_set():
+                    self._stream()
             except Exception as e:
-                if not self.halt.is_set() and time.time() >= self.pause_bis:
-                    print('Mitschnitt unterbrochen:', type(e).__name__, str(e)[:60], flush=True)
-            finally:
-                self.stoppen()
-                self._resp = None
-            self.halt.wait(30)
-
-    def start(self):
-        threading.Thread(target=self._schleife, name='mitschnitt', daemon=True).start()
+                if not self.halt.is_set():
+                    print('Mitschnitt unterbrochen:', type(e).__name__, flush=True)
+                    self.halt.wait(30)
 
     def macs(self, netdev):
-        m = {}
-        for cfg in C['netz_geraete']:
-            namen = {P.norm_name(n) for n in cfg.get('namen') or []}
-            for d in netdev.get('active', []) + netdev.get('passive', []):
-                if isinstance(d, dict) and d.get('mac') and P.norm_name(d.get('name')) in namen:
-                    m[d['mac']] = cfg['id']
-        self.z.setze_macs(m)
+        geaendert = self.z.setze_macs(P.netz_macs(netdev, C['netz_geraete']))
+        if geaendert and self._bereit_ab is not None:
+            # Vor der ersten Zuordnung lief alles unter _rest. Auch nach einem
+            # Wechsel darf die alte Zuordnung keine Messung vortaeuschen.
+            self._messluecke()
 
     def cpu_pruefen(self):
+        if not self._aktiv():
+            return None
         try:
             cu = _data_lua(C['master_ip'], 'ecoStat', {'xhr': 1, 'lang': 'de', 'useajax': 1}).get('cpuutil', {})
             ser = cu.get('series') or []
             ser = ser[0] if ser and isinstance(ser[0], list) else ser
-            last = ser[-1] if ser else None
-        except Exception:
-            return None
-        if isinstance(last, (int, float)) and last > self.cfg['cpu_max']:
-            self.hoch += 1
-            if self.hoch >= 2 and time.time() >= self.pause_bis:
-                self.pause_bis = time.time() + 1800
-                print('Mitschnitt 30 Min Pause: FritzBox-CPU', last, '%', flush=True)
-                self.stoppen()
-        else:
+            last = float(ser[-1])
+            if not 0 <= last <= 100:
+                raise ValueError('Ungueltige CPU-Last')
+        except Exception as e:
             self.hoch = 0
+            print('Mitschnitt-CPU nicht gelesen:', type(e).__name__, flush=True)
+            return None
+        self.hoch = self.hoch + 1 if last > self.cfg['cpu_max'] else 0
+        if self.hoch >= 2:
+            with self._zustand:
+                self.hoch = 0
+                self.pause_bis = time.monotonic() + 1800
+            print('Mitschnitt 30 Min Pause: FritzBox-CPU', last, '%', flush=True)
         return last
 
     def verkehr(self):
-        """Stand je Geraet, oder None wenn der Mitschnitt nicht frisch laeuft."""
-        if time.time() - self.letztes_paket > 120:
-            return None
-        return self.z.stand()
+        """Keine Messung waehrend Start, Pause, Ausfall oder Wiederverbindung."""
+        with self._zustand:
+            jetzt = time.monotonic()
+            if (not self._aktiv() or self.letztes_paket is None or jetzt < self._bereit_ab
+                    or jetzt - self.letztes_paket > 120):
+                return None
+            return self.z.stand()
 
 
 _mitschnitt = [None]
@@ -323,17 +454,17 @@ def lies_netz():
     """Internet-Leitung (Online-Monitor) + Netzgeraete der Master-Box, nur lesend. None bei Fehler."""
     ip = C['master_ip']
     try:
+        m = _mitschnitt[0]
+        if m is not None:
+            m.cpu_pruefen()  # auch wenn netMoni oder netDev ausfaellt
         mon = _data_lua(ip, 'netMoni', {'xhr': 1, 'lang': 'de', 'useajax': 1, 'no_sidrenew': ''})
         dev = _data_lua(ip, 'netDev')
-        m = _mitschnitt[0]
         verkehr = None
         if m is not None:
             m.macs(dev)
-            m.cpu_pruefen()
             verkehr = m.verkehr()
         return P.netz_auswerten(mon, dev, C['netz_geraete'], verkehr=verkehr)
     except Exception as e:
-        _sids.pop(ip, None)
         print('Netz nicht gelesen:', type(e).__name__, flush=True)
         return None
 
@@ -587,7 +718,6 @@ def main():
         print('Noch kein gespeicherter Halter-Stand', flush=True)
     except (OSError, ValueError, RecursionError) as e:
         print('Halter-Lesefehler:', type(e).__name__, flush=True)
-    db_bereit = False
     mq = C['mqtt']
     cl = mqtt.Client(client_id='fritzgps61')
     cl.username_pw_set(mq['user'], mq['passwort'])
@@ -623,12 +753,20 @@ def main():
     cl.on_connect_fail = lambda c, u: print('MQTT nicht erreichbar', flush=True)
     cl.connect_async(mq['host'], mq.get('port', 1883), 60)
     cl.loop_start()
-    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))   # finally/atexit laufen lassen
-    if C['netz_mitschnitt']['aktiv']:
-        _mitschnitt[0] = Mitschnitt(C['netz_mitschnitt'])
-        _mitschnitt[0].start()
-        import atexit
-        atexit.register(lambda: (_mitschnitt[0].halt.set(), _mitschnitt[0].stoppen()))
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+    try:
+        if C['netz_mitschnitt']['aktiv']:
+            _mitschnitt[0] = Mitschnitt(C['netz_mitschnitt'])
+            _mitschnitt[0].start()
+        _dienst(cl, personen, halter)
+    finally:
+        if _mitschnitt[0] is not None:
+            _mitschnitt[0].stoppen()
+            _mitschnitt[0] = None
+
+
+def _dienst(cl, personen, halter):
+    db_bereit = False
     print('FritzGPS v%s gestartet, %d Personen, %d Boxen' % (VERSION, len(personen), len(C['boxen'])), flush=True)
     runde = 0; dt = T_NORMAL
     while True:

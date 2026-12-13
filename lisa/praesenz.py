@@ -286,6 +286,63 @@ def _verbindung(geraet):
     return "WLAN" if geraet.get("type") == "wlan" else None
 
 
+def _netz_treffer(netdev, geraete_cfg):
+    """Eindeutige Heimnetztreffer je ID, fuer Anzeige und Mitschnitt gemeinsam."""
+    ids = {}
+    for cfg in geraete_cfg or []:
+        for alias in cfg.get("namen") or []:
+            name = norm_name(alias)
+            if name and cfg.get("id"):
+                ids.setdefault(name, set()).add(cfg["id"])
+
+    dev = netdev or {}
+    gaeste = {norm_mac(g.get("mac") if isinstance(g, dict) else g)
+              for key in ("guest", "guests", "gast") if isinstance(dev.get(key), list)
+              for g in dev[key]}
+    zeilen = [(g, key == "active") for key in ("active", "passive")
+              for g in dev.get(key) or [] if isinstance(g, dict)]
+    heim = []
+    for g, aktiv in zeilen:
+        mac = norm_mac(g.get("mac"))
+        if any(str(g.get(k) or "").strip().lower() not in ("", "0", "false", "no", "nein")
+               for k in ("guest", "isGuest", "gast")):
+            gaeste.add(mac)
+        else:
+            heim.append((g, aktiv, mac))
+
+    kandidaten, mac_ids = {}, {}
+    for g, aktiv, mac in heim:
+        name = norm_name(g.get("name"))
+        if name not in ids or (mac and mac in gaeste):
+            continue
+        if mac:
+            mac_ids.setdefault(mac, set()).update(ids[name])
+        if len(ids[name]) == 1:
+            gid, = ids[name]
+            kandidaten.setdefault(gid, []).append((g, aktiv, mac, name))
+
+    treffer = {}
+    for gid, gruppe in kandidaten.items():
+        aktiv = gruppe[0][1]  # active steht vor passive
+        namen = {}
+        for g, an, mac, name in gruppe:
+            if an == aktiv:
+                namen.setdefault(name, []).append((g, mac))
+        for eintraege in namen.values():
+            g, mac = eintraege[0]
+            if len(eintraege) > 1 and (not mac or any(m != mac for _, m in eintraege)):
+                continue
+            if not mac or len(mac_ids[mac]) == 1:
+                treffer.setdefault(gid, []).append((g, aktiv, mac))
+    return treffer
+
+
+def netz_macs(netdev, geraete_cfg):
+    """Normalisierte MAC -> konfigurierte Geraete-ID, nur intern."""
+    return {mac: gid for gid, gruppe in _netz_treffer(netdev, geraete_cfg).items()
+            for _, _, mac in gruppe if mac}
+
+
 def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None, verkehr=None):
     """Online-Monitor + Heimnetzliste der Master-Box -> Netz-Feed ohne MAC/IP.
 
@@ -318,14 +375,11 @@ def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None, verkehr=None):
         }
     except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
         leitung = None
-    alle = [(g, True) for g in (netdev or {}).get("active", []) if isinstance(g, dict)]
-    alle += [(g, False) for g in (netdev or {}).get("passive", []) if isinstance(g, dict)]
+    zuordnung = _netz_treffer(netdev, geraete_cfg)
     geraete = []
     for cfg in geraete_cfg or []:
-        namen = {norm_name(n) for n in cfg.get("namen") or [] if norm_name(n)}
-        treffer = [(g, a) for g, a in alle if norm_name(g.get("name")) in namen]
-        treffer.sort(key=lambda t: not t[1])  # aktive zuerst
-        g, aktiv = treffer[0] if treffer else ({}, False)
+        treffer = zuordnung.get(cfg.get("id"))
+        g, aktiv, _ = treffer[0] if treffer else ({}, False, "")
         zustand = ((g.get("state") or {}).get("class") or "") if isinstance(g.get("state"), dict) else ""
         online = aktiv and (zustand.startswith("globe_online") or zustand == "led_green")
         v = (verkehr or {}).get(cfg.get("id")) if verkehr is not None else None

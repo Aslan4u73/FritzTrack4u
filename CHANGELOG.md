@@ -3,25 +3,26 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
-### Planned
-- HACS / Home Assistant custom component (one-click install)
-- 3D "X-ray house" web visualization bundled with the repo
-- Guided calibration UI (record room fingerprints by button press)
-- 2-minute presence buffer (bridge short iPhone Wi-Fi standby gaps)
-
-## [Unreleased]
+## [0.4.0] - 2026-12-13
 
 ### Added
-- `lisa/netz_zaehler.py`: Verkehr je Geraet aus dem FritzBox-Paketmitschnitt (nur Bytes je MAC und Richtung,
-  nur Internet-Gegenseite, nichts gespeichert). Liest das FritzBox-pcap (Kuznetzov, Satzkopf 24 Byte).
-- `fritzgps.py` 7.2.0: Klasse `Mitschnitt` hinter `netz_mitschnitt.aktiv` (Standard aus), CPU-Waechter
-  (zweimal ueber `cpu_max` -> 30 Min Pause), Stopp bei Dienst-Ende.
+- Verkehr je Geraet aus dem FritzBox-Paketmitschnitt (`lisa/netz_zaehler.py`): nur Bytes je MAC und Richtung,
+  nur Internet-Gegenseite, nichts gespeichert. FritzBox-pcap (Kuznetzov, Satzkopf 24 Byte).
+- `fritzgps.py` 7.2.0: Mitschnitt-Thread hinter `netz_mitschnitt.aktiv`, CPU-Waechter (2x ueber `cpu_max` -> 30 Min Pause),
+  Ueberlast-Bremse (laesst Pakete kontrolliert aus, Fenster gilt dann als nicht gemessen), Neuanmeldung bei SID-Ablauf,
+  bestaetigter Stopp auf der Box bei Dienst-Ende.
 - Feed `netz.geraete[]`: `down_mbit`, `up_mbit`, `spitze_mbit`, `verlauf_mbit`; `netz.verkehr_je_geraet`.
+  `None` = keine gueltige Messung (Start, Pause, Luecke).
+
+### Fixed (ASTRA 6.3, high)
+- Doppelzaehlung ueber die Bruecke, internes IPv6/Multicast/Broadcast, Doppel-VLAN, Gast mit gleichem Geraetenamen,
+  Thread-Sicherheit bei MAC- und Fensterwechsel, veraltete Werte nach Unterbrechung.
 
 ### Gemessen
-- 10-Minuten-Test 13.12.2026 03:15-03:26 an der Master-Box: 297.440 Pakete, FritzBox-CPU max. 27 %, sauber gestoppt.
-- Noch nicht im Dienst auf R2D2 aktiv; ASTRA 6.3 haertet den Zaehler (Ueberlast, Thread-Sicherheit).
+- Parser lokal: 170.300 Pakete/s; Strom-Test 960.000 Pakete (960 Mbit/s) ohne Auslassung.
+- 10-Minuten-Test an der Master-Box: 297.440 Pakete, FritzBox-CPU max. 27 %.
+- Live auf R2D2 seit 13.12.2026 03:32: `verkehr_je_geraet=True`, PC Buero 1,56/0,18 Mbit/s.
+- 72 Tests gruen.
 
 ## [0.3.0] - 2026-12-13
 ### Added

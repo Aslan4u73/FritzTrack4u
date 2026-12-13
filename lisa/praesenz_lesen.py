@@ -139,14 +139,18 @@ def _netz(s, jetzt):
     frisch = (s.get("state") not in (None, "unknown", "unavailable") and gemeldet is not None
               and 0 <= jetzt - gemeldet <= NETZ_FRISCH_S)
     leitung = a.get("leitung") if isinstance(a.get("leitung"), dict) else None
-    geraete = [g for g in a.get("geraete") or [] if isinstance(g, dict)]
+    verkehr = frisch and a.get("verkehr_je_geraet") is True
+    geraete = []
+    for g in a.get("geraete") or []:
+        if frisch and isinstance(g, dict):
+            daten = {k: g.get(k) for k in ("id", "name", "online", "verbindung", "link_mbit")}
+            for k in ("down_mbit", "up_mbit", "spitze_mbit", "verlauf_mbit"):
+                daten[k] = g.get(k) if verkehr else None
+            geraete.append(daten)
     return {"stand": a.get("stand"), "frisch": frisch,
             "alter_s": round(jetzt - gemeldet) if gemeldet is not None else None,
             "leitung": leitung if frisch else None,
-            "verkehr_je_geraet": bool(a.get("verkehr_je_geraet")) if frisch else False,
-            "geraete": [{k: g.get(k) for k in ("id", "name", "online", "verbindung", "link_mbit",
-                                              "down_mbit", "up_mbit", "spitze_mbit", "verlauf_mbit")}
-                        for g in geraete] if frisch else []}
+            "verkehr_je_geraet": verkehr, "geraete": geraete}
 
 
 def lies(ha_get, jetzt=None):
