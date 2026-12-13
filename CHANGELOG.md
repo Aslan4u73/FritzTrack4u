@@ -3,6 +3,13 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.6.1] - 2026-12-13
+
+### Fixed
+- Die CI installiert pytest und führt damit auch die Hostlisten-Tests aus.
+- Die fehlende Testdatei `fixtures/hostlist_beispiel.xml` ergänzt. Heimnetz und
+  Gastnetz verwenden getrennte IPv4-Dokumentationsbereiche.
+
 ## [0.6.0] - 2026-12-13
 
 ### Changed
