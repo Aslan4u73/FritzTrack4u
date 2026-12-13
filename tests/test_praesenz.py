@@ -334,3 +334,18 @@ class Netz(unittest.TestCase):
 
     def test_leser_ohne_netz_sensor(self):
         self.assertIsNone(L.aus_states([], jetzt=1_800_000_000)["netz"])
+
+
+class NetzVerkehr(unittest.TestCase):
+    def test_verkehr_je_geraet(self):
+        v = {"konsole": {"down_mbit": 42.0, "up_mbit": 3.0, "spitze_mbit": 50.0, "verlauf_mbit": [1.0, 45.0]}}
+        f = P.netz_auswerten(NETMONI, NETDEV, NETZ_CFG, jetzt=1_000_000, verkehr=v)
+        g = {x["id"]: x for x in f["geraete"]}
+        self.assertTrue(f["verkehr_je_geraet"])
+        self.assertEqual(g["konsole"]["down_mbit"], 42.0)
+        self.assertEqual(g["tv"]["down_mbit"], 0.0)        # gemessen, aber still
+
+    def test_ohne_mitschnitt_none(self):
+        f = P.netz_auswerten(NETMONI, NETDEV, NETZ_CFG, jetzt=1_000_000)
+        self.assertFalse(f["verkehr_je_geraet"])
+        self.assertIsNone(f["geraete"][0]["down_mbit"])

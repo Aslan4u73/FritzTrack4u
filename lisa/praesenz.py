@@ -286,12 +286,13 @@ def _verbindung(geraet):
     return "WLAN" if geraet.get("type") == "wlan" else None
 
 
-def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None):
+def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None, verkehr=None):
     """Online-Monitor + Heimnetzliste der Master-Box -> Netz-Feed ohne MAC/IP.
 
     netmoni: data von data.lua page=netMoni; netdev: data von page=netDev;
     geraete_cfg: [{"id","name","namen":[FritzBox-Geraetenamen]}].
-    Verkehr gibt die FritzBox nur fuer die ganze Leitung her, nicht je Geraet.
+    verkehr: optional {id: {"down_mbit","up_mbit","spitze_mbit","verlauf_mbit"}} aus dem
+    Mitschnitt-Zaehler (netz_zaehler.py); ohne ihn bleiben die Verkehrsfelder None.
     """
     jetzt = time.time() if jetzt is None else jetzt
     leitung = None
@@ -327,9 +328,15 @@ def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None):
         g, aktiv = treffer[0] if treffer else ({}, False)
         zustand = ((g.get("state") or {}).get("class") or "") if isinstance(g.get("state"), dict) else ""
         online = aktiv and (zustand.startswith("globe_online") or zustand == "led_green")
+        v = (verkehr or {}).get(cfg.get("id")) if verkehr is not None else None
+        if verkehr is not None and v is None:
+            v = {"down_mbit": 0.0, "up_mbit": 0.0, "spitze_mbit": 0.0, "verlauf_mbit": []}
         geraete.append({
             "id": cfg.get("id"), "name": cfg.get("name"), "bekannt": bool(treffer), "online": online,
             "verbindung": _verbindung(g) if online else None,
             "link_mbit": _link_mbit(g) if online else None,
+            "down_mbit": v["down_mbit"] if v else None, "up_mbit": v["up_mbit"] if v else None,
+            "spitze_mbit": v["spitze_mbit"] if v else None, "verlauf_mbit": v["verlauf_mbit"] if v else None,
         })
-    return {"schema": NETZ_SCHEMA, "stand": iso(jetzt), "leitung": leitung, "geraete": geraete}
+    return {"schema": NETZ_SCHEMA, "stand": iso(jetzt), "leitung": leitung, "geraete": geraete,
+            "verkehr_je_geraet": verkehr is not None}

@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Guided calibration UI (record room fingerprints by button press)
 - 2-minute presence buffer (bridge short iPhone Wi-Fi standby gaps)
 
+## [Unreleased]
+
+### Added
+- `lisa/netz_zaehler.py`: Verkehr je Geraet aus dem FritzBox-Paketmitschnitt (nur Bytes je MAC und Richtung,
+  nur Internet-Gegenseite, nichts gespeichert). Liest das FritzBox-pcap (Kuznetzov, Satzkopf 24 Byte).
+- `fritzgps.py` 7.2.0: Klasse `Mitschnitt` hinter `netz_mitschnitt.aktiv` (Standard aus), CPU-Waechter
+  (zweimal ueber `cpu_max` -> 30 Min Pause), Stopp bei Dienst-Ende.
+- Feed `netz.geraete[]`: `down_mbit`, `up_mbit`, `spitze_mbit`, `verlauf_mbit`; `netz.verkehr_je_geraet`.
+
+### Gemessen
+- 10-Minuten-Test 13.12.2026 03:15-03:26 an der Master-Box: 297.440 Pakete, FritzBox-CPU max. 27 %, sauber gestoppt.
+- Noch nicht im Dienst auf R2D2 aktiv; ASTRA 6.3 haertet den Zaehler (Ueberlast, Thread-Sicherheit).
+
 ## [0.3.0] - 2026-12-13
 ### Added
 - Internet line in the feed: `fritzgps.py` v7.1.0 reads the master box online monitor (`netMoni`, read-only)

@@ -143,8 +143,10 @@ def _netz(s, jetzt):
     return {"stand": a.get("stand"), "frisch": frisch,
             "alter_s": round(jetzt - gemeldet) if gemeldet is not None else None,
             "leitung": leitung if frisch else None,
-            "geraete": [{k: g.get(k) for k in ("id", "name", "online", "verbindung", "link_mbit")} for g in geraete]
-            if frisch else []}
+            "verkehr_je_geraet": bool(a.get("verkehr_je_geraet")) if frisch else False,
+            "geraete": [{k: g.get(k) for k in ("id", "name", "online", "verbindung", "link_mbit",
+                                              "down_mbit", "up_mbit", "spitze_mbit", "verlauf_mbit")}
+                        for g in geraete] if frisch else []}
 
 
 def lies(ha_get, jetzt=None):
