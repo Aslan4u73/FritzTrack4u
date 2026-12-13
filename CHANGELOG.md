@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Guided calibration UI (record room fingerprints by button press)
 - 2-minute presence buffer (bridge short iPhone Wi-Fi standby gaps)
 
+## [0.3.0] - 2026-12-13
+### Added
+- Internet line in the feed: `fritzgps.py` v7.1.0 reads the master box online monitor (`netMoni`, read-only)
+  and the home network list, publishes HA sensor `Internet Leitung` (Mbit/s) with attributes, writes
+  `~/fritzgps_netz.json`. `praesenz.netz_auswerten()` (pure, tested): current down/up Mbit/s, line maximum,
+  load %, 20 x 5 s history, guest share, configured devices online/offline + connection type and link rate.
+  No MAC/IP in the output.
+- `praesenz_lesen.py`: new `netz` block (fresh <= 420 s).
+- 5 new tests (36 total).
+### Notes
+- Per-device traffic is **not** available from the FritzBox (measured): only the whole line.
+
 ## [0.2.0] - 2026-12-13
 ### Added
 - `lisa/fritzgps.py` v7.0.0: the presence daemon that actually runs on the LISA home server, now in the repo

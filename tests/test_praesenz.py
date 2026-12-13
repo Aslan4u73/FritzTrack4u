@@ -275,3 +275,62 @@ class BoardLeser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+NETMONI = {"sampling_interval": 5000, "connections": [{"connected": True}],
+           "sync_groups": [{"downstream": 1000000000, "upstream": 500000000,
+                            "ds_bps_curr": [12500000, 250000], "ds_guest_bps_curr": [125000, 0], "ds_mc_bps_curr": [0, 0],
+                            "us_realtime_bps_curr": [1000, 0], "us_important_bps_curr": [0, 0],
+                            "us_default_bps_curr": [6249000, 125000], "us_background_bps_curr": [0, 0]}]}
+NETDEV = {"active": [
+    {"name": "Konsole-1", "type": "ethernet", "port": "LAN 2 mit 1 Gbit/s ", "state": {"class": "globe_online"},
+     "properties": [], "mac": "02:00:00:00:00:09", "ipv4": {"ip": "10.0.0.9"}},
+    {"name": "Fernseher-1", "type": "wlan", "port": "WLAN", "state": {"class": "led_green"},
+     "properties": [{"txt": "2,4 GHz, 78 / 1 Mbit/s"}]}],
+    "passive": [{"name": "Tablet-1", "type": "wlan", "state": {"class": ""}}]}
+NETZ_CFG = [{"id": "konsole", "name": "Konsole", "namen": ["Konsole 1"]},
+            {"id": "tv", "name": "TV", "namen": ["Fernseher-1"]},
+            {"id": "tablet", "name": "Tablet", "namen": ["Tablet-1"]},
+            {"id": "pc", "name": "PC", "namen": ["Gibtsnicht"]}]
+
+
+class Netz(unittest.TestCase):
+    def test_leitung_neuester_wert_vorn_und_mbit(self):
+        n = P.netz_auswerten(NETMONI, NETDEV, NETZ_CFG, jetzt=1_000_000)["leitung"]
+        self.assertEqual(n["down_mbit"], 101.0)   # (12.5 MB/s + 0.125 MB/s Gast) * 8
+        self.assertEqual(n["up_mbit"], 50.0)
+        self.assertEqual((n["down_max_mbit"], n["up_max_mbit"]), (1000, 500))
+        self.assertEqual(n["down_pct"], 10.1)
+        self.assertEqual(n["verlauf_down_mbit"], [2.0, 101.0])  # aelteste zuerst
+        self.assertEqual(n["takt_s"], 5)
+
+    def test_geraete_ohne_mac_ip(self):
+        f = P.netz_auswerten(NETMONI, NETDEV, NETZ_CFG, jetzt=1_000_000)
+        g = {x["id"]: x for x in f["geraete"]}
+        self.assertEqual((g["konsole"]["online"], g["konsole"]["verbindung"], g["konsole"]["link_mbit"]), (True, "LAN", 1000))
+        self.assertEqual((g["tv"]["online"], g["tv"]["verbindung"], g["tv"]["link_mbit"]), (True, "WLAN 2,4 GHz", 78))
+        self.assertEqual((g["tablet"]["online"], g["tablet"]["bekannt"]), (False, True))
+        self.assertEqual((g["pc"]["online"], g["pc"]["bekannt"]), (False, False))
+        import json
+        txt = json.dumps(f)
+        self.assertNotIn("02:00", txt); self.assertNotIn("10.0.0", txt)
+
+    def test_kaputter_monitor_legt_geraete_nicht_lahm(self):
+        f = P.netz_auswerten({"sync_groups": []}, NETDEV, NETZ_CFG, jetzt=1_000_000)
+        self.assertIsNone(f["leitung"])
+        self.assertEqual(len(f["geraete"]), 4)
+
+    def test_leser_netz_frisch_und_alt(self):
+        jetzt = 1_800_000_000
+        attr = P.netz_auswerten(NETMONI, NETDEV, NETZ_CFG, jetzt=jetzt)
+        st = {"entity_id": L.NETZ, "state": "101.0", "attributes": attr,
+              "last_reported": L._iso(jetzt - 30)}
+        n = L.aus_states([st], jetzt=jetzt)["netz"]
+        self.assertTrue(n["frisch"]); self.assertEqual(n["leitung"]["down_mbit"], 101.0)
+        self.assertEqual(len(n["geraete"]), 4)
+        st["last_reported"] = L._iso(jetzt - 900)
+        n = L.aus_states([st], jetzt=jetzt)["netz"]
+        self.assertFalse(n["frisch"]); self.assertIsNone(n["leitung"]); self.assertEqual(n["geraete"], [])
+
+    def test_leser_ohne_netz_sensor(self):
+        self.assertIsNone(L.aus_states([], jetzt=1_800_000_000)["netz"])

@@ -14,5 +14,9 @@
     {"id": "ben", "name": "Ben", "macs": [], "namen": ["Galaxy-Ben"]}
   ],
   "abwesend_nach_s": 600,
-  "www_kopie": true
+  "www_kopie": true,
+  "netz_geraete": [
+    {"id": "pc", "name": "PC Büro", "namen": ["PC-NAME-IN-DER-FRITZBOX"]},
+    {"id": "konsole", "name": "Konsole", "namen": ["PS5-XXXXXX"]}
+  ]
 }

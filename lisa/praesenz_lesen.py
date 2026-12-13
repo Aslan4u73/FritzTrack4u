@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 SCHEMA = "fritztrack4u.praesenz/1"
 PREFIX = "sensor.fritzbox_personen_gps_position_"
 GAESTE = "sensor.fritzbox_personen_gps_gaeste_im_haus"
+NETZ = "sensor.fritzbox_personen_gps_internet_leitung"  # ab fritzgps 7.1
+NETZ_FRISCH_S = 420  # Daemon taktet bei leerem Haus alle 300 s
 # Stockwerke von unten nach oben; Nummern wie etage_nr in fritzgps.
 STOCKWERKE = [(0, "Keller"), (1, "Erdgeschoss"), (2, "1. Etage"), (3, "2. Etage")]
 FRISCH_S = 600  # aelter als 10 Min ohne Meldung = Messung steht
@@ -46,7 +48,7 @@ def _wahr(wert):
 def aus_states(states, jetzt=None, stockwerke=STOCKWERKE, frisch_s=FRISCH_S):
     """states: Liste wie GET /api/states (oder nur die passenden Eintraege)."""
     jetzt = time.time() if jetzt is None else jetzt
-    personen, gaeste, neueste = [], None, None
+    personen, gaeste, neueste, netz = [], None, None, None
     for s in states:
         if not isinstance(s, dict) or not isinstance(s.get("entity_id"), str):
             continue
@@ -56,6 +58,9 @@ def aus_states(states, jetzt=None, stockwerke=STOCKWERKE, frisch_s=FRISCH_S):
                 gaeste = int(s.get("state"))
             except (TypeError, ValueError, OverflowError):
                 gaeste = None
+            continue
+        if e == NETZ:
+            netz = _netz(s, jetzt)
             continue
         if not e.startswith(PREFIX):
             continue
@@ -121,7 +126,25 @@ def aus_states(states, jetzt=None, stockwerke=STOCKWERKE, frisch_s=FRISCH_S):
         "personen": personen,
         "geraete": geraete,
         "gaeste_anzahl": gaeste,
+        "netz": netz,
     }
+
+
+def _netz(s, jetzt):
+    """Internet-Leitung (ganze Leitung, nicht je Geraet) + Netzgeraete online/offline."""
+    a = s.get("attributes")
+    if not isinstance(a, dict):
+        return None
+    gemeldet = _ts(s.get("last_reported")) or _ts(s.get("last_updated"))
+    frisch = (s.get("state") not in (None, "unknown", "unavailable") and gemeldet is not None
+              and 0 <= jetzt - gemeldet <= NETZ_FRISCH_S)
+    leitung = a.get("leitung") if isinstance(a.get("leitung"), dict) else None
+    geraete = [g for g in a.get("geraete") or [] if isinstance(g, dict)]
+    return {"stand": a.get("stand"), "frisch": frisch,
+            "alter_s": round(jetzt - gemeldet) if gemeldet is not None else None,
+            "leitung": leitung if frisch else None,
+            "geraete": [{k: g.get(k) for k in ("id", "name", "online", "verbindung", "link_mbit")} for g in geraete]
+            if frisch else []}
 
 
 def lies(ha_get, jetzt=None):

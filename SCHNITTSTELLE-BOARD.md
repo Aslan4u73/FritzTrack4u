@@ -87,6 +87,41 @@ Probe auf C-3PO (gibt nur Zählungen aus):
 Der Feed enthält **keine** MAC- oder IP-Adressen. Er enthält Vornamen und Stockwerke der Familie:
 nur im Heimnetz ausliefern, nie an fremde Anbieter.
 
+## Block `netz`: Internet-Leitung und Netzgeräte (ab fritzgps 7.1 / Feed 0.3.0)
+
+Quelle: Master-Box, nur lesend (`data.lua` Online-Monitor `netMoni` + Heimnetzliste `netDev`), je Zyklus
+des Daemons (60 s, bei Bewegung 15 s, leeres Haus 300 s). HA-Sensor `sensor.fritzbox_personen_gps_internet_leitung`
+(Zustand = aktueller Download in Mbit/s, alles Weitere in den Attributen). `praesenz_lesen.py` legt ihn als `netz` in den Feed:
+
+```json
+"netz": {
+  "stand": "2026-12-13T03:04:38+01:00", "frisch": true, "alter_s": 12,
+  "leitung": {
+    "online": true, "down_mbit": 1.5, "up_mbit": 0.1, "down_max_mbit": 1000, "up_max_mbit": 566,
+    "down_pct": 0.1, "up_pct": 0.0, "gast_down_mbit": 0.0, "takt_s": 5,
+    "verlauf_down_mbit": [ … 20 Werte, älteste zuerst, je 5 s … ],
+    "verlauf_up_mbit":   [ … ]
+  },
+  "geraete": [
+    {"id": "pc_buero", "name": "PC Büro", "online": true, "verbindung": "LAN", "link_mbit": 1000},
+    {"id": "ps5", "name": "PS5 …", "online": false, "verbindung": null, "link_mbit": null}
+  ]
+}
+```
+
+- `leitung` ist die **ganze** Leitung. Verkehr **je Gerät** gibt die FritzBox nicht her (gemessen 13.12.:
+  Online-Monitor nur gesamt + Gast + Upload-Prioritätsklassen). `link_mbit` ist die Verbindungsrate des Geräts
+  (LAN-Port oder WLAN-Funkrate), **nicht** sein Verbrauch.
+- Darstellungsidee: Leitung unter dem Haus glüht nach `down_pct`/`up_pct`, Verlauf als Lauflicht;
+  Geräte als Punkte an der Leitung, hell = online.
+- `frisch: false` (älter als 420 s) → `leitung: null`, `geraete: []`.
+- Welche Geräte erscheinen, steht in `netz_geraete` der lokalen Konfiguration (FritzBox-Gerätenamen), keine MAC/IP im Feed.
+
+## Block `auto` (Board, vorbereitet)
+
+Das 3D-Haus liest `"auto": {"zuhause": bool, "ladestand": 0-100}`. Kommt, sobald BMW CarData
+(BavarianData in HA) eingerichtet ist; bis dahin fehlt der Block und der Wagen steht fest in der Garage.
+
 ## Grenzen (ehrlich)
 
 - Stockwerk = welche FritzBox das Handy hat. An Treppen/Grenzen kann es zur Nachbar-Etage springen.

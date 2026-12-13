@@ -18,7 +18,7 @@ from collections import deque
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import praesenz as P  # noqa: E402
 
-VERSION = '7.0.0'
+VERSION = '7.1.0'
 HOME = os.path.expanduser('~')
 CFG = os.environ.get('FRITZGPS_CONFIG', os.path.join(HOME, 'fritzgps.local.json'))
 FP = os.path.join(HOME, 'fritzgps_fingerprints.json')
@@ -27,6 +27,7 @@ DEBUG_JSON = os.path.join(HOME, 'fritzgps_debug.json')
 MESH_JSON = os.path.join(HOME, 'fritzgps_mesh_full.json')
 FEED_JSON = os.path.join(HOME, 'fritzgps_praesenz.json')
 HALTER_JSON = os.path.join(HOME, 'fritzgps_halter.json')
+NETZ_JSON = os.path.join(HOME, 'fritzgps_netz.json')
 WWW = '/var/lib/homeassistant/homeassistant/www/roentgen/'
 
 ETAGE_NR = P.ETAGE_NR
@@ -56,6 +57,7 @@ def lade_config(pfad=CFG):
     c.setdefault('abwesend_nach_s', 600)
     c.setdefault('master_ip', c['boxen'][0][1])
     c.setdefault('www_kopie', True)
+    c.setdefault('netz_geraete', [])
     return c
 
 
@@ -196,6 +198,28 @@ def refresh_namecache():
         return False
 
 
+def _data_lua(ip, page, extra=None):
+    sid = get_sid(ip)
+    if not sid:
+        raise ValueError('Keine SID')
+    q = {'sid': sid, 'page': page, 'xhrId': 'all'}
+    q.update(extra or {})
+    return json.loads(http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode()).decode())['data']
+
+
+def lies_netz():
+    """Internet-Leitung (Online-Monitor) + Netzgeraete der Master-Box, nur lesend. None bei Fehler."""
+    ip = C['master_ip']
+    try:
+        mon = _data_lua(ip, 'netMoni', {'xhr': 1, 'lang': 'de', 'useajax': 1, 'no_sidrenew': ''})
+        dev = _data_lua(ip, 'netDev')
+        return P.netz_auswerten(mon, dev, C['netz_geraete'])
+    except Exception as e:
+        _sids.pop(ip, None)
+        print('Netz nicht gelesen:', type(e).__name__, flush=True)
+        return None
+
+
 def fremd_name(mac):
     return _namecache.get(mac.upper(), mac[-8:])
 
@@ -305,6 +329,10 @@ def mqtt_discovery(cl, personen):
         'name': 'Gaeste im Haus', 'unique_id': 'fritzgps_gaeste',
         'state_topic': 'fritzgps/gaeste/anzahl', 'json_attributes_topic': 'fritzgps/gaeste/attr',
         'icon': 'mdi:account-question', 'device': dev}), retain=True)
+    cl.publish('homeassistant/sensor/fritzgps_netz/config', json.dumps({
+        'name': 'Internet Leitung', 'unique_id': 'fritzgps_netz', 'unit_of_measurement': 'Mbit/s',
+        'state_topic': 'fritzgps/netz/down', 'json_attributes_topic': 'fritzgps/netz/attr',
+        'icon': 'mdi:web', 'device': dev}), retain=True)
 
 
 def _www(quelle, ziel):
@@ -420,6 +448,14 @@ def trocken():
         print(' P%d zuhause=%s stockwerk=%s ueber=%s' % (i, s['zuhause'], s.get('etage'), s.get('erkannt_ueber')))
     feed = P.feed(personen, status, C['boxen'], boxen_ok, T_NORMAL)
     print('feed_bytes', len(json.dumps(feed)), '| zuhause_anzahl', feed['zuhause_anzahl'])
+    n = lies_netz()
+    if n is None:
+        print('netz: nicht gelesen')
+    else:
+        ln = n['leitung'] or {}
+        print('netz: leitung', 'ok' if n['leitung'] else 'fehlt', '| down_mbit', ln.get('down_mbit'), '| up_mbit', ln.get('up_mbit'),
+              '| max', ln.get('down_max_mbit'), '/', ln.get('up_max_mbit'), '| verlauf', len(ln.get('verlauf_down_mbit') or []),
+              '| geraete konfiguriert', len(n['geraete']), 'online', sum(1 for g in n['geraete'] if g['online']))
 
 
 def main():
@@ -559,6 +595,15 @@ def main():
             except (OSError, ValueError) as e:
                 print('Halter-Schreibfehler:', type(e).__name__, flush=True)
             anzahl = len(gaeste) if boxen_ok and _namen_aktuell[0] else None
+            netz = lies_netz()
+            if netz is not None:
+                ln = netz.get('leitung') or {}
+                cl.publish('fritzgps/netz/down', str(ln.get('down_mbit') if ln.get('down_mbit') is not None else 'unknown'))
+                cl.publish('fritzgps/netz/attr', json.dumps(netz))
+                try:
+                    schreibe_json_atomar(NETZ_JSON, netz)
+                except (OSError, ValueError) as e:
+                    print('Netz-Datei nicht geschrieben:', type(e).__name__, flush=True)
             schreibe_json_atomar(FEED_JSON, P.feed(personen, status, C['boxen'], boxen_ok, dt, anzahl))
             print(time.strftime('%H:%M:%S'), 'boxen=' + str(len(boxen_ok)), 'zuhause=' + str(len(anwesend)),
                   'gaeste=' + str(anzahl), 'LIVE' if time.time() < live_until[0] else ('bewegung' if bewegung else 'normal'), flush=True)

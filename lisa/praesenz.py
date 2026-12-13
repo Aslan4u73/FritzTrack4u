@@ -242,3 +242,94 @@ def feed(personen, status, boxen, boxen_ok, takt_s, gaeste_anzahl=None, jetzt=No
         "stockwerke": stockwerke, "personen": [e for e in plist if e["art"] == "person"],
         "geraete": [e for e in plist if e["art"] == "geraet"], "gaeste_anzahl": gaeste_anzahl,
     }
+
+
+# --- Internet-Leitung und Netzgeraete (ab fritzgps 7.1) -------------------
+NETZ_SCHEMA = "fritztrack4u.netz/1"
+
+
+def _mbit(bytes_pro_s):
+    """FritzBox-Online-Monitor liefert Byte/s -> Mbit/s, 1 Nachkommastelle."""
+    try:
+        return round(float(bytes_pro_s) * 8 / 1e6, 1)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _reihe(liste):
+    return [x if isinstance(x, (int, float)) and x >= 0 else 0 for x in (liste or [])]
+
+
+def _summe(*reihen):
+    n = max((len(r) for r in reihen), default=0)
+    return [sum(r[i] for r in reihen if i < len(r)) for i in range(n)]
+
+
+def _link_mbit(geraet):
+    """'5 GHz, 866 / 866 Mbit/s' oder 'LAN 3 mit 1 Gbit/s' -> Mbit/s (Verbindungsrate, nicht Verkehr)."""
+    texte = [geraet.get("port") or ""] + [p.get("txt", "") for p in geraet.get("properties") or [] if isinstance(p, dict)]
+    for t in texte:
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:/\s*\d+\s*)?(G|M)bit/s", t)
+        if m:
+            wert = float(m.group(1).replace(",", "."))
+            return int(wert * 1000) if m.group(2) == "G" else int(wert)
+    return None
+
+
+def _verbindung(geraet):
+    if geraet.get("type") == "ethernet":
+        return "LAN"
+    for p in geraet.get("properties") or []:
+        m = re.search(r"(2,4|5|6)\s*GHz", p.get("txt", "") if isinstance(p, dict) else "")
+        if m:
+            return "WLAN " + m.group(1) + " GHz"
+    return "WLAN" if geraet.get("type") == "wlan" else None
+
+
+def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None):
+    """Online-Monitor + Heimnetzliste der Master-Box -> Netz-Feed ohne MAC/IP.
+
+    netmoni: data von data.lua page=netMoni; netdev: data von page=netDev;
+    geraete_cfg: [{"id","name","namen":[FritzBox-Geraetenamen]}].
+    Verkehr gibt die FritzBox nur fuer die ganze Leitung her, nicht je Geraet.
+    """
+    jetzt = time.time() if jetzt is None else jetzt
+    leitung = None
+    try:
+        sg = netmoni["sync_groups"][0]
+        down = _summe(_reihe(sg.get("ds_bps_curr")), _reihe(sg.get("ds_guest_bps_curr")), _reihe(sg.get("ds_mc_bps_curr")))
+        up = _summe(*(_reihe(sg.get(k)) for k in ("us_realtime_bps_curr", "us_important_bps_curr",
+                                                  "us_default_bps_curr", "us_background_bps_curr")))
+        down_max = round(sg["downstream"] / 1e6) if sg.get("downstream") else None
+        up_max = round(sg["upstream"] / 1e6) if sg.get("upstream") else None
+        d0, u0 = _mbit(down[0]) if down else None, _mbit(up[0]) if up else None
+        verb = (netmoni.get("connections") or [{}])[0]
+        leitung = {
+            "online": bool(verb.get("connected")),
+            "down_mbit": d0, "up_mbit": u0, "down_max_mbit": down_max, "up_max_mbit": up_max,
+            "down_pct": round(100 * d0 / down_max, 1) if d0 is not None and down_max else None,
+            "up_pct": round(100 * u0 / up_max, 1) if u0 is not None and up_max else None,
+            "gast_down_mbit": _mbit((_reihe(sg.get("ds_guest_bps_curr")) or [0])[0]),
+            # aelteste zuerst, damit das Board von links nach rechts zeichnen kann
+            "verlauf_down_mbit": [_mbit(x) for x in reversed(down)],
+            "verlauf_up_mbit": [_mbit(x) for x in reversed(up)],
+            "takt_s": round((netmoni.get("sampling_interval") or 5000) / 1000),
+        }
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        leitung = None
+    alle = [(g, True) for g in (netdev or {}).get("active", []) if isinstance(g, dict)]
+    alle += [(g, False) for g in (netdev or {}).get("passive", []) if isinstance(g, dict)]
+    geraete = []
+    for cfg in geraete_cfg or []:
+        namen = {norm_name(n) for n in cfg.get("namen") or [] if norm_name(n)}
+        treffer = [(g, a) for g, a in alle if norm_name(g.get("name")) in namen]
+        treffer.sort(key=lambda t: not t[1])  # aktive zuerst
+        g, aktiv = treffer[0] if treffer else ({}, False)
+        zustand = ((g.get("state") or {}).get("class") or "") if isinstance(g.get("state"), dict) else ""
+        online = aktiv and (zustand.startswith("globe_online") or zustand == "led_green")
+        geraete.append({
+            "id": cfg.get("id"), "name": cfg.get("name"), "bekannt": bool(treffer), "online": online,
+            "verbindung": _verbindung(g) if online else None,
+            "link_mbit": _link_mbit(g) if online else None,
+        })
+    return {"schema": NETZ_SCHEMA, "stand": iso(jetzt), "leitung": leitung, "geraete": geraete}
