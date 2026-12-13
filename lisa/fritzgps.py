@@ -13,13 +13,14 @@
 # MQTT-Themen und HA-Entitaeten bleiben dieselben wie in v6.2.
 import argparse, datetime, hashlib, json, os, re, signal, sqlite3, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import praesenz as P  # noqa: E402
 import netz_zaehler as NZ  # noqa: E402
 
-VERSION = '7.3.1'
+VERSION = '7.4.0'
 HOME = os.path.expanduser('~')
 CFG = os.environ.get('FRITZGPS_CONFIG', os.path.join(HOME, 'fritzgps.local.json'))
 FP = os.path.join(HOME, 'fritzgps_fingerprints.json')
@@ -44,7 +45,7 @@ T_NORMAL = 60; T_BEWEGUNG = 15; T_RUHE = 300; T_LIVE = 3; LIVE_DAUER = 60
 NAMEN_NEU_LADEN_S = 120  # auch Umbenennungen bekannter MACs mitbekommen
 NETZ_HERZSCHLAG_S = 30
 NETZ_MIN_TAKT_S = 3
-NETDEV_TTL_S = 60
+NETDEV_TTL_S = 10
 
 C = {}  # Konfiguration aus fritzgps.local.json
 live_until = [0.0]; kalib_req = deque(maxlen=1)
@@ -52,6 +53,7 @@ _sids = {}; _namecache = {}; _namecache_ts = [None]; _letzte_etage = {}
 _sid_lock = threading.Lock()
 _anmeldungen = {}
 _netdev_lock = threading.Lock()
+_netdev_abruf_lock = threading.Lock()
 _netdev_cache = {}  # IP -> (Zeit, letzter gueltiger Stand, letzter Abruf erfolgreich)
 _namen_aktuell = [False]
 _wlan_dienste = {}
@@ -213,7 +215,6 @@ def sammle_alle():
     boxen_ok = []; boxinfo = []
     for name, ip, _etage in C['boxen']:
         try:
-            # TR-064 authentifiziert sich selbst, die Web-SID gilt nur fuer netDev.
             g, komplett = box_geraete(ip)
             if komplett:
                 boxen_ok.append(name)
@@ -246,28 +247,76 @@ def refresh_namecache():
         return False
 
 
-def _netdev(ip):
-    """Hauptzyklus: nur vollstaendige Listen ersetzen den letzten Stand."""
-    with _netdev_lock:
-        jetzt = time.monotonic()
-        if ip in _netdev_cache:
-            seit, dev, ok = _netdev_cache[ip]
-            if jetzt - seit < NETDEV_TTL_S:
-                if not ok:
-                    raise ValueError('netDev nach Fehler noch gesperrt')
-                return dev
-        else:
-            dev = None
-        _netdev_cache[ip] = (jetzt, dev, False)
+def _hostliste_netdev(xml):
+    """TR-064-Hostliste in das bisherige netDev-Format umsetzen."""
+    liste = ET.fromstring(xml, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    dev = {'active': [], 'passive': []}
+    anzahl = None
+    if liste.tag != 'List':
+        raise ValueError('Ungueltige Hostliste')
+    for item in liste:
+        if item.tag is ET.Comment:
+            m = re.fullmatch(r'\s*devicehosts\s*:\s*(\d+)\s*', item.text)
+            if m:
+                anzahl = int(m.group(1))
+            continue
+        mac = item.findtext('MACAddress', '').strip()
+        name = item.findtext('HostName')
+        aktiv = item.findtext('Active', '').strip()
+        if item.tag != 'Item' or not mac or name is None or not aktiv:
+            raise ValueError('Unvollstaendiger Host')
+        gast = item.findtext('X_AVM-DE_Guest', '').strip() == '1'
+        typ = {'802.11': 'wlan', 'Ethernet': 'ethernet'}.get(item.findtext('InterfaceType'), 'unknown')
+        speed = item.findtext('X_AVM-DE_Speed', '').strip()
+        rate = speed + ' Mbit/s' if speed.isdigit() else ''
+        port = ''
+        if typ == 'ethernet':
+            port = ('LAN ' + item.findtext('X_AVM-DE_Port', '')).strip()
+            if rate:
+                port += ' mit ' + rate
+        dev['active' if aktiv == '1' else 'passive'].append({
+            'name': name, 'mac': mac, 'guest': gast, 'type': typ, 'port': port,
+            'state': {'class': 'globe_online_guest' if gast else 'globe_online'},
+            'properties': [{'txt': rate}] if rate else []})
+    gesamt = len(dev['active']) + len(dev['passive'])
+    if not gesamt or (anzahl is not None and gesamt != anzahl):
+        raise ValueError('Unvollstaendige Hostliste')
+    return dev
 
-    neu = _data_lua(ip, 'netDev')
-    if not isinstance(neu, dict) or not all(
-            isinstance(zeilen, list) and all(isinstance(g, dict) for g in zeilen)
-            for zeilen in (neu.get('active'), neu.get('passive', []))):
-        raise ValueError('Ungueltige Heimnetzliste')
-    with _netdev_lock:
-        _netdev_cache[ip] = (time.monotonic(), neu, True)
-    return neu
+
+def _hostliste_laden(ip):
+    antwort = tr064(ip, 'urn:dslforum-org:service:Hosts:1', '/upnp/control/hosts',
+                    'X_AVM-DE_GetHostListPath', '', timeout=20)
+    pfad = ET.fromstring(antwort).findtext('.//{*}NewX_AVM-DE_HostListPath', '').strip()
+    if not pfad.startswith('/') or pfad.startswith('//'):
+        raise ValueError('Ungueltiger Hostlistenpfad')
+    xml = http('http://' + ip + ':49000' + pfad, timeout=20, tries=1)
+    return _hostliste_netdev(xml)
+
+
+def _netdev(ip):
+    """Nur Abrufe serialisieren. Der Netz-Thread liest waehrenddessen den alten Stand."""
+    with _netdev_abruf_lock:
+        with _netdev_lock:
+            seit, dev, ok = _netdev_cache.get(ip, (None, None, False))
+        if seit is not None and time.monotonic() - seit < NETDEV_TTL_S:
+            if not ok:
+                raise ValueError('netDev nach Fehler noch gesperrt')
+            return dev
+
+        try:
+            neu = _hostliste_laden(ip)
+            if not isinstance(neu, dict) or not all(
+                    isinstance(zeilen, list) and all(isinstance(g, dict) for g in zeilen)
+                    for zeilen in (neu.get('active'), neu.get('passive'))):
+                raise ValueError('Ungueltige Heimnetzliste')
+        except Exception:
+            with _netdev_lock:
+                _netdev_cache[ip] = (time.monotonic(), dev, False)
+            raise
+        with _netdev_lock:
+            _netdev_cache[ip] = (time.monotonic(), neu, True)
+        return neu
 
 
 def _netdev_stand(ip):
@@ -282,10 +331,9 @@ def _data_lua(ip, page, extra=None):
         raise ValueError('Keine SID')
     q = {'sid': sid, 'page': page, 'xhrId': 'all'}
     q.update(extra or {})
-    timeout = 90 if page == 'netDev' else 8
     try:
         roh = http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode(),
-                   tries=1, timeout=timeout)
+                   tries=1, timeout=8)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             _sid_verwerfen(ip, sid)
@@ -901,15 +949,31 @@ def main():
             cl.loop_stop()
 
 
+def _geraete_schleife(halt):
+    # Der Personenzyklus kann bis zu fuenf Minuten schlafen.
+    while not halt.is_set():
+        try:
+            _netdev(C['master_ip'])
+        except Exception as e:
+            print('Heimnetzliste nicht aktualisiert:', type(e).__name__, flush=True)
+        halt.wait(NETDEV_TTL_S)
+
+
 def _dienst(cl, personen, halter):
     halt = threading.Event()
     netz = threading.Thread(target=_netz_schleife, args=(cl, halt), name='netz', daemon=True)
+    geraete = threading.Thread(target=_geraete_schleife, args=(halt,), name='geraete', daemon=True)
     netz.start()
     try:
+        geraete.start()
         _personen_dienst(cl, personen, halter)
     finally:
         halt.set()
         netz.join(timeout=15)
+        if geraete.ident is not None:
+            geraete.join(timeout=15)
+        if geraete.is_alive():
+            print('Geraete-Thread beim Dienstende noch aktiv', flush=True)
         if netz.is_alive():
             print('Netz-Thread beim Dienstende noch aktiv', flush=True)
 

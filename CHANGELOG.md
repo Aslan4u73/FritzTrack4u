@@ -3,6 +3,13 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.6.0] - 2026-12-13
+
+### Changed
+- `fritzgps.py` 7.4.0 lädt die Heimnetzliste über TR-064 mit 10 s Cache-Dauer.
+  Der Geräteabruf blockiert `netMoni` nicht mehr über `data.lua`. Bei Fehlern
+  bleibt der letzte gültige Stand erhalten.
+
 ## [0.5.1] - 2026-12-13
 
 ### Fixed

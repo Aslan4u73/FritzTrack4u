@@ -20,7 +20,9 @@ import fritzgps as F
 
 IP = "192.0.2.77"
 MAC = "02:00:00:00:00:77"
-DEV = {"active": [{"name": "PC", "mac": MAC, "state": {"class": "led_green"}}]}
+DEV = (f"<List><Item><MACAddress>{MAC}</MACAddress><HostName>PC</HostName>"
+       "<Active>1</Active><X_AVM-DE_Guest>0</X_AVM-DE_Guest></Item></List>").encode()
+HOST_URL = "http://" + IP + ":49000/devicehostlist.lua"
 
 
 class LiveBefund(unittest.TestCase):
@@ -38,6 +40,8 @@ class LiveBefund(unittest.TestCase):
         self.login_original = F.login
         self.login = stack.enter_context(patch.object(F, "login", return_value="sid"))
         self.box = stack.enter_context(patch.object(F.urllib.request, "urlopen"))
+        self.tr = stack.enter_context(patch.object(F, "tr064", return_value=(
+            "<Response><NewX_AVM-DE_HostListPath>/devicehostlist.lua</NewX_AVM-DE_HostListPath></Response>")))
         self.sekunde = 0
         stack.enter_context(patch.object(F.P, "time", SimpleNamespace(time=lambda: 100000 + self.sekunde)))
         stack.enter_context(patch.object(F, "time", SimpleNamespace(monotonic=lambda: self.sekunde)))
@@ -53,13 +57,13 @@ class LiveBefund(unittest.TestCase):
         m = F._mitschnitt[0] = F.Mitschnitt({"cpu_max": 85})
 
         def box(req, timeout):
-            page = parse_qs(req.data.decode())["page"][0]
+            page = "Hosts" if req.full_url == HOST_URL else parse_qs(req.data.decode())["page"][0]
             aufrufe.append((self.sekunde, page, timeout, threading.current_thread()))
-            if page == "netDev":
+            if page == "Hosts":
                 start.set()
                 if not fertig.wait(2):
                     raise TimeoutError()
-                data = DEV
+                return io.BytesIO(DEV)
             elif page == "netMoni":
                 self.sekunde += 2
                 data = {"sync_groups": [{"ds_bps_curr": [125000 * self.sekunde]}]}
@@ -98,8 +102,10 @@ class LiveBefund(unittest.TestCase):
                 lauf.result(timeout=3)
             self.assertEqual(list(pfad.parent.iterdir()), [pfad])
 
-        self.assertEqual([(t, timeout, th) for t, p, timeout, th in aufrufe if p == "netDev"],
-                         [(0, 90, threading.main_thread())])
+        self.tr.assert_called_once()
+        self.assertNotIn("netDev", [p for _, p, _, _ in aufrufe])
+        self.assertEqual([(t, timeout, th) for t, p, timeout, th in aufrufe if p == "Hosts"],
+                         [(0, 20, threading.main_thread())])
         self.assertEqual([(t, timeout) for t, p, timeout, _ in aufrufe if p == "netMoni"],
                          [(t, 8) for t in range(0, 71, 5)])
         cpu = [t for t, p, timeout, _ in aufrufe if p == "ecoStat" and timeout == 8]
@@ -117,16 +123,18 @@ class LiveBefund(unittest.TestCase):
         self.login.assert_called_once()
 
     def test_letzter_stand_bleibt_bei_timeout_und_defekter_liste(self):
-        self.box.side_effect = [io.BytesIO(json.dumps({"data": DEV}).encode()),
-                                TimeoutError(), io.BytesIO(b'{"data":{}}')]
+        self.box.side_effect = [io.BytesIO(DEV), TimeoutError(), io.BytesIO(b'{"data":{}}'),
+                                io.BytesIO(b"<List><Item/></List>"), io.BytesIO(b'{"data":{}}')]
         self.assertTrue(F.refresh_namecache())
+        self.login.assert_not_called()
         with ThreadPoolExecutor(max_workers=1) as pool:
             for self.sekunde in (120, 240):
                 self.assertFalse(F.refresh_namecache())
-                with patch.object(F, "_data_lua", return_value={}) as lua:
+                with patch.object(F, "_data_lua", wraps=F._data_lua) as lua:
                     feed = pool.submit(F.lies_netz).result(timeout=2)
                 self.assertEqual([c.args[1] for c in lua.call_args_list], ["netMoni"])
                 self.assertTrue(feed["geraete"][0]["online"])
+        self.assertEqual(self.tr.call_count, 3)
         self.login.assert_called_once()
 
     def test_langsamer_login_und_taktueberziehung(self):
