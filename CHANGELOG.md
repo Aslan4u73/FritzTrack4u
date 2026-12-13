@@ -3,6 +3,28 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.5.1] - 2026-12-13
+
+### Fixed
+- `fritzgps.py` 7.3.1 nach dem Live-Befund auf R2D2. Nur der Hauptzyklus ruft
+  `netDev` ab (90 s Timeout). Der Netz-Thread liest den letzten gueltigen Stand
+  fuer MAC-Zuordnung und Online-Status. Bis zur ersten Liste liefert er die Leitung
+  mit unbekannten Geraeten und ohne Verkehrswerte je Geraet.
+- Keine gemeinsame HTTP-Sperre. `netMoni` und `ecoStat` haben je 8 s Timeout,
+  der Login 15 s je Anfrage. Transportfehler behalten die SID. Der Netz-Thread
+  fragt seriell ab und prueft die CPU hoechstens einmal pro Minute.
+- Regressionstest mit simulierter Box (15 s `netDev`, 2 s `netMoni`). Bei
+  wechselnden Messwerten wird die Netz-Datei alle 5 s atomar aktualisiert.
+
+## [0.5.0] - 2026-12-13
+
+### Changed
+- `fritzgps.py` 7.3.0 liest Leitung und Mitschnitt-Verkehr unabhaengig vom Personenzyklus
+  alle 5 s (`netz_takt_s`, mindestens 3 s). MQTT und atomare Netz-Datei werden bei
+  Aenderung oder nach 30 s aktualisiert. Ein neuer Zeitstempel allein gilt nicht als Aenderung.
+- Netz- und Personenzyklus teilen die Heimnetzliste (`netDev`, hoechstens ein Abruf pro Minute).
+  Bei Fehlern steigt die Wartezeit bis auf 30 s. `--trocken` bleibt ein einzelner Durchlauf.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

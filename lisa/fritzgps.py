@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import praesenz as P  # noqa: E402
 import netz_zaehler as NZ  # noqa: E402
 
-VERSION = '7.2.0'
+VERSION = '7.3.1'
 HOME = os.path.expanduser('~')
 CFG = os.environ.get('FRITZGPS_CONFIG', os.path.join(HOME, 'fritzgps.local.json'))
 FP = os.path.join(HOME, 'fritzgps_fingerprints.json')
@@ -42,23 +42,33 @@ DAUER_NAME = ['tv', 'telefunken', 'thermomix', 'blink', 'lwip', 'echo', 'alexa',
 
 T_NORMAL = 60; T_BEWEGUNG = 15; T_RUHE = 300; T_LIVE = 3; LIVE_DAUER = 60
 NAMEN_NEU_LADEN_S = 120  # auch Umbenennungen bekannter MACs mitbekommen
+NETZ_HERZSCHLAG_S = 30
+NETZ_MIN_TAKT_S = 3
+NETDEV_TTL_S = 60
 
 C = {}  # Konfiguration aus fritzgps.local.json
 live_until = [0.0]; kalib_req = deque(maxlen=1)
 _sids = {}; _namecache = {}; _namecache_ts = [None]; _letzte_etage = {}
 _sid_lock = threading.Lock()
+_anmeldungen = {}
+_netdev_lock = threading.Lock()
+_netdev_cache = {}  # IP -> (Zeit, letzter gueltiger Stand, letzter Abruf erfolgreich)
 _namen_aktuell = [False]
 _wlan_dienste = {}
 
 
 def lade_config(pfad=CFG):
-    c = json.load(open(pfad, encoding='utf-8'))
+    with open(pfad, encoding='utf-8') as f:
+        c = json.load(f)
     for k in ('fritzbox', 'boxen', 'personen'):
         if k not in c:
             raise SystemExit('fritzgps.local.json: Feld %r fehlt' % k)
     c.setdefault('abwesend_nach_s', 600)
     c.setdefault('master_ip', c['boxen'][0][1])
     c.setdefault('www_kopie', True)
+    if type(c.setdefault('netz_takt_s', 5)) is not int:
+        raise SystemExit('fritzgps.local.json: netz_takt_s muss eine ganze Zahl sein')
+    c['netz_takt_s'] = max(NETZ_MIN_TAKT_S, c['netz_takt_s'])
     c.setdefault('netz_geraete', [])
     c.setdefault('netz_mitschnitt', {})
     c['netz_mitschnitt'].setdefault('aktiv', False)
@@ -78,11 +88,11 @@ def http(url, data=None, timeout=15, tries=4):
                 return r
         except urllib.error.HTTPError as e:
             e.close()
-            if e.code in (401, 403):
-                return None
+            if e.code in (401, 403) or versuch + 1 == tries:
+                raise
         except OSError:
             if versuch + 1 == tries:
-                return None
+                raise
         if versuch + 1 < tries:
             time.sleep(2.0)
     return None
@@ -90,7 +100,8 @@ def http(url, data=None, timeout=15, tries=4):
 
 def login(ip, *, kurz=False):
     fb = C['fritzbox']
-    optionen = {'tries': 1, 'timeout': 2} if kurz else {}
+    # Die erste Anmeldung kann allein schon rund 12 s dauern.
+    optionen = {'tries': 1, 'timeout': 2 if kurz else 15}
     x = http('http://' + ip + '/login_sid.lua', **optionen)
     if not x:
         return None
@@ -110,19 +121,33 @@ def login(ip, *, kurz=False):
 
 
 def get_sid(ip, *, kurz=False):
+    # Haupt- und Netzzyklus teilen auch eine laufende Anmeldung. Der Mitschnitt
+    # muss beim Stoppen seine kurzen Fristen einhalten.
     with _sid_lock:
         sid, ts = _sids.get(ip, (None, 0))
         if sid and time.monotonic() - ts < 900:
             return sid
-    # Keine Sperre ueber langsame Anmeldungen im Hauptthread hinweg halten.
-    neu = login(ip, kurz=kurz)
-    with _sid_lock:
-        aktuell, seit = _sids.get(ip, (None, 0))
-        if aktuell and seit != ts and time.monotonic() - seit < 900:
-            return aktuell
-        if neu:
-            _sids[ip] = (neu, time.monotonic())
-        return neu
+        _sids.pop(ip, None)  # Abgelaufene SID auch bei fehlgeschlagenem Login sperren.
+        offen = _anmeldungen.get(ip)
+        if not kurz and offen is None:
+            _anmeldungen[ip] = threading.Event()
+    if not kurz and offen is not None:
+        offen.wait()
+        with _sid_lock:
+            return _sids.get(ip, (None, 0))[0]
+    try:
+        neu = login(ip, kurz=kurz)
+        with _sid_lock:
+            aktuell, seit = _sids.get(ip, (None, 0))
+            if aktuell and time.monotonic() - seit < 900:
+                return aktuell
+            if neu:
+                _sids[ip] = (neu, time.monotonic())
+            return neu
+    finally:
+        if not kurz:
+            with _sid_lock:
+                _anmeldungen.pop(ip).set()
 
 
 def _sid_verwerfen(ip, sid):
@@ -206,7 +231,7 @@ def refresh_namecache():
     _namecache_ts[0] = time.monotonic()
     ip = C['master_ip']
     try:
-        dev = _data_lua(ip, 'netDev')
+        dev = _netdev(ip)
         neu = {}
         for dv in dev.get('passive', []) + dev['active']:
             m = P.norm_mac(dv.get('mac'))
@@ -221,22 +246,62 @@ def refresh_namecache():
         return False
 
 
+def _netdev(ip):
+    """Hauptzyklus: nur vollstaendige Listen ersetzen den letzten Stand."""
+    with _netdev_lock:
+        jetzt = time.monotonic()
+        if ip in _netdev_cache:
+            seit, dev, ok = _netdev_cache[ip]
+            if jetzt - seit < NETDEV_TTL_S:
+                if not ok:
+                    raise ValueError('netDev nach Fehler noch gesperrt')
+                return dev
+        else:
+            dev = None
+        _netdev_cache[ip] = (jetzt, dev, False)
+
+    neu = _data_lua(ip, 'netDev')
+    if not isinstance(neu, dict) or not all(
+            isinstance(zeilen, list) and all(isinstance(g, dict) for g in zeilen)
+            for zeilen in (neu.get('active'), neu.get('passive', []))):
+        raise ValueError('Ungueltige Heimnetzliste')
+    with _netdev_lock:
+        _netdev_cache[ip] = (time.monotonic(), neu, True)
+    return neu
+
+
+def _netdev_stand(ip):
+    """Nur lesen, auch waehrend eines Abrufs oder nach dessen Fehlschlag."""
+    with _netdev_lock:
+        return _netdev_cache.get(ip, (None, None, False))[1]
+
+
 def _data_lua(ip, page, extra=None):
-    kurz = page == 'ecoStat'
-    sid = get_sid(ip, kurz=kurz)
+    sid = get_sid(ip)
     if not sid:
         raise ValueError('Keine SID')
     q = {'sid': sid, 'page': page, 'xhrId': 'all'}
     q.update(extra or {})
-    optionen = {'tries': 1, 'timeout': 2} if kurz else {}
+    timeout = 90 if page == 'netDev' else 8
     try:
-        roh = http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode(), **optionen)
-        if not roh:
-            raise ValueError('Keine Antwort von data.lua')
-        return json.loads(roh)['data']
-    except (ValueError, KeyError, TypeError, OSError):
-        _sid_verwerfen(ip, sid)
+        roh = http('http://' + ip + '/data.lua', urllib.parse.urlencode(q).encode(),
+                   tries=1, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            _sid_verwerfen(ip, sid)
         raise
+    if not roh:
+        raise ValueError('Keine Antwort von data.lua')
+    if roh.lstrip().startswith(b'<') and b'login' in roh.lower():
+        _sid_verwerfen(ip, sid)
+        raise ValueError('Anmeldung erforderlich')
+    antwort = json.loads(roh)
+    if not isinstance(antwort, dict):
+        raise ValueError('Ungueltige Antwort von data.lua')
+    if antwort.get('page') == 'login' or antwort.get('sid') == '0000000000000000':
+        _sid_verwerfen(ip, sid)
+        raise ValueError('Anmeldung erforderlich')
+    return antwort['data']
 
 
 class Mitschnitt:
@@ -249,6 +314,7 @@ class Mitschnitt:
     def __init__(self, cfg):
         self.cfg = cfg
         self.z = NZ.Zaehler()
+        self._geraete = None
         self.halt = threading.Event()
         self.pause_bis = 0.0  # ausschliesslich monotone Zeit
         self.letztes_paket = None
@@ -409,7 +475,11 @@ class Mitschnitt:
                     self.halt.wait(30)
 
     def macs(self, netdev):
+        # Der Hauptzyklus ersetzt die Liste als Ganzes.
+        if self._geraete is netdev:
+            return
         geaendert = self.z.setze_macs(P.netz_macs(netdev, C['netz_geraete']))
+        self._geraete = netdev
         if geaendert and self._bereit_ab is not None:
             # Vor der ersten Zuordnung lief alles unter _rest. Auch nach einem
             # Wechsel darf die alte Zuordnung keine Messung vortaeuschen.
@@ -450,23 +520,85 @@ class Mitschnitt:
 _mitschnitt = [None]
 
 
-def lies_netz():
+def lies_netz(*, cpu_pruefen=True, geraete_lesen=_netdev_stand):
     """Internet-Leitung (Online-Monitor) + Netzgeraete der Master-Box, nur lesend. None bei Fehler."""
     ip = C['master_ip']
     try:
         m = _mitschnitt[0]
-        if m is not None:
+        if m is not None and cpu_pruefen:
             m.cpu_pruefen()  # auch wenn netMoni oder netDev ausfaellt
         mon = _data_lua(ip, 'netMoni', {'xhr': 1, 'lang': 'de', 'useajax': 1, 'no_sidrenew': ''})
-        dev = _data_lua(ip, 'netDev')
+        try:
+            dev = geraete_lesen(ip)
+        except Exception as e:
+            print('Heimnetzliste nicht aktualisiert:', type(e).__name__, flush=True)
+            dev = _netdev_stand(ip)
         verkehr = None
         if m is not None:
-            m.macs(dev)
-            verkehr = m.verkehr()
+            if dev is not None:
+                m.macs(dev)
+            elif m._geraete is not None:
+                dev = m._geraete
+            if dev is not None:
+                verkehr = m.verkehr()
         return P.netz_auswerten(mon, dev, C['netz_geraete'], verkehr=verkehr)
     except Exception as e:
         print('Netz nicht gelesen:', type(e).__name__, flush=True)
         return None
+
+
+def _netz_senden(cl, netz):
+    down = (netz.get('leitung') or {}).get('down_mbit')
+    try:
+        schreibe_json_atomar(NETZ_JSON, netz)
+    except (OSError, ValueError) as e:
+        print('Netz-Datei nicht geschrieben:', type(e).__name__, flush=True)
+    zustand = cl.publish('fritzgps/netz/down', str(down) if down is not None else 'unknown')
+    attribute = cl.publish('fritzgps/netz/attr', json.dumps(netz))
+    if zustand.rc or attribute.rc:
+        raise ConnectionError('MQTT-Netzmeldung abgelehnt')
+
+
+def _netz_schleife(cl, halt):
+    # Nur die synchrone Schleife im Hauptthread hat keinen Personenzyklus.
+    # Der Dienst startet immer einen eigenen Thread mit reinem Cache-Zugriff.
+    geraete_lesen = _netdev if threading.current_thread() is threading.main_thread() else _netdev_stand
+    takt = min(C['netz_takt_s'], NETZ_HERZSCHLAG_S)
+    zuletzt = None
+    herzschlag = cpu_ab = 0.0
+    pause = takt
+    faellig = time.monotonic()
+    while not halt.is_set():
+        start = time.monotonic()
+        try:
+            # CPU-Waechter beibehalten, ohne ecoStat in jedem kurzen Takt abzurufen.
+            pruefen = start >= cpu_ab
+            netz = lies_netz(cpu_pruefen=pruefen, geraete_lesen=geraete_lesen)
+            if pruefen:
+                cpu_ab = time.monotonic() + 60
+            if halt.is_set():
+                return
+            if netz is not None:
+                inhalt = {k: v for k, v in netz.items() if k != 'stand'}
+                if inhalt != zuletzt or start >= herzschlag:
+                    _netz_senden(cl, netz)
+                    zuletzt = inhalt
+                    herzschlag = faellig + NETZ_HERZSCHLAG_S
+                pause = takt
+                # Feste Termine ohne Drift. Zu dicht am Herzschlag beide Abfragen zusammenlegen.
+                faellig += takt
+                if herzschlag - faellig < NETZ_MIN_TAKT_S:
+                    faellig = herzschlag
+                jetzt = time.monotonic()
+                if faellig <= jetzt:
+                    faellig = jetzt + NETZ_MIN_TAKT_S
+                halt.wait(faellig - jetzt)
+                continue
+        except Exception as e:
+            print('Netz-Takt fehlgeschlagen:', type(e).__name__, flush=True)
+        pause = min(2 * pause, NETZ_HERZSCHLAG_S)
+        halt.wait(pause)
+        faellig = time.monotonic()
 
 
 def fremd_name(mac):
@@ -760,12 +892,29 @@ def main():
             _mitschnitt[0].start()
         _dienst(cl, personen, halter)
     finally:
-        if _mitschnitt[0] is not None:
-            _mitschnitt[0].stoppen()
-            _mitschnitt[0] = None
+        try:
+            if _mitschnitt[0] is not None:
+                _mitschnitt[0].stoppen()
+                _mitschnitt[0] = None
+        finally:
+            cl.disconnect()
+            cl.loop_stop()
 
 
 def _dienst(cl, personen, halter):
+    halt = threading.Event()
+    netz = threading.Thread(target=_netz_schleife, args=(cl, halt), name='netz', daemon=True)
+    netz.start()
+    try:
+        _personen_dienst(cl, personen, halter)
+    finally:
+        halt.set()
+        netz.join(timeout=15)
+        if netz.is_alive():
+            print('Netz-Thread beim Dienstende noch aktiv', flush=True)
+
+
+def _personen_dienst(cl, personen, halter):
     db_bereit = False
     print('FritzGPS v%s gestartet, %d Personen, %d Boxen' % (VERSION, len(personen), len(C['boxen'])), flush=True)
     runde = 0; dt = T_NORMAL
@@ -857,15 +1006,6 @@ def _dienst(cl, personen, halter):
             except (OSError, ValueError) as e:
                 print('Halter-Schreibfehler:', type(e).__name__, flush=True)
             anzahl = len(gaeste) if boxen_ok and _namen_aktuell[0] else None
-            netz = lies_netz()
-            if netz is not None:
-                ln = netz.get('leitung') or {}
-                cl.publish('fritzgps/netz/down', str(ln.get('down_mbit') if ln.get('down_mbit') is not None else 'unknown'))
-                cl.publish('fritzgps/netz/attr', json.dumps(netz))
-                try:
-                    schreibe_json_atomar(NETZ_JSON, netz)
-                except (OSError, ValueError) as e:
-                    print('Netz-Datei nicht geschrieben:', type(e).__name__, flush=True)
             schreibe_json_atomar(FEED_JSON, P.feed(personen, status, C['boxen'], boxen_ok, dt, anzahl))
             print(time.strftime('%H:%M:%S'), 'boxen=' + str(len(boxen_ok)), 'zuhause=' + str(len(anwesend)),
                   'gaeste=' + str(anzahl), 'LIVE' if time.time() < live_until[0] else ('bewegung' if bewegung else 'normal'), flush=True)
