@@ -26,6 +26,8 @@ class NetzTakt(unittest.TestCase):
         self.enterContext(patch.dict(F._netdev_cache, {}, clear=True))
         self.enterContext(patch.object(F, "_mitschnitt", [None]))
         self.enterContext(patch("builtins.print"))
+        # Takt-Tests brauchen nur eine Box-Antwort, den TR-064-Weg prueft test_online_monitor.py
+        self.enterContext(patch.object(F, "_online_monitor", side_effect=lambda ip: F._data_lua(ip, "netMoni")))
         self.cl = Mock()
         self.cl.publish.return_value.rc = 0
         self.schreiben = F.schreibe_json_atomar

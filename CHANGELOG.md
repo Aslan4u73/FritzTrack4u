@@ -3,6 +3,14 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.6.2] - 2026-12-20
+
+### Fixed
+- `fritzgps.py` 7.5.0 liest die Internet-Leitung über TR-064 (`X_AVM-DE_GetOnlineMonitor`)
+  statt über die Seite `netMoni`. FRITZ!OS 8.51 kennt diese Seite nicht mehr und liefert
+  stattdessen nach rund 10 s die Übersicht. Dadurch fehlte die Leitung seit 16.12.2026.
+- Das Gastnetz ist dort nicht getrennt ausgewiesen und gilt als unbekannt statt als 0.
+
 ## [0.6.1] - 2026-12-13
 
 ### Fixed

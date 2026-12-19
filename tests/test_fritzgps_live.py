@@ -36,6 +36,8 @@ class LiveBefund(unittest.TestCase):
             stack.enter_context(patch.object(F, name, {}))
         stack.enter_context(patch.object(F, "_namecache_ts", [None]))
         stack.enter_context(patch.object(F, "_mitschnitt", [None]))
+        # Takt-Tests brauchen nur eine Box-Antwort, den TR-064-Weg prueft test_online_monitor.py
+        stack.enter_context(patch.object(F, "_online_monitor", side_effect=lambda ip: F._data_lua(ip, "netMoni")))
         stack.enter_context(patch("builtins.print"))
         self.login_original = F.login
         self.login = stack.enter_context(patch.object(F, "login", return_value="sid"))

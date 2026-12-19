@@ -47,6 +47,8 @@ class MitschnittTest(unittest.TestCase):
                                             "netz_geraete": [{"id": "pc", "namen": ["PC"]}]}, clear=True))
         self.enterContext(patch.dict(F._sids, {}, clear=True))
         self.enterContext(patch.object(F, "_mitschnitt", [None]))
+        # Hier zaehlt der Ablauf, den TR-064-Weg prueft test_online_monitor.py
+        self.enterContext(patch.object(F, "_online_monitor", side_effect=lambda ip: F._data_lua(ip, "netMoni")))
         self.login = self.enterContext(patch.object(F, "login", return_value="alt"))
         self.http = self.enterContext(patch.object(F.urllib.request, "urlopen", side_effect=self.box))
         self.log = self.enterContext(patch("builtins.print"))

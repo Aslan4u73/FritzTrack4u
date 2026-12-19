@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import praesenz as P  # noqa: E402
 import netz_zaehler as NZ  # noqa: E402
 
-VERSION = '7.4.0'
+VERSION = '7.5.0'
 HOME = os.path.expanduser('~')
 CFG = os.environ.get('FRITZGPS_CONFIG', os.path.join(HOME, 'fritzgps.local.json'))
 FP = os.path.join(HOME, 'fritzgps_fingerprints.json')
@@ -568,6 +568,35 @@ class Mitschnitt:
 _mitschnitt = [None]
 
 
+def _online_monitor(ip):
+    """Leitungswerte ueber TR-064, in der Form der frueheren data.lua-Seite netMoni.
+
+    FRITZ!OS 8.51 kennt netMoni nicht mehr und liefert dafuer nach ~10 s die Uebersicht.
+    Alle *_bps-Werte der Box sind Byte/s, neueste zuerst, 20 Werte im 5-s-Abstand.
+    """
+    def holen(dienst, ctrl, aktion, inner=''):
+        antwort = tr064(ip, 'urn:dslforum-org:service:' + dienst + ':1', '/upnp/control/' + ctrl, aktion, inner, timeout=8)
+        return {e.tag.split('}')[-1]: (e.text or '').strip() for e in ET.fromstring(antwort).iter()}
+
+    m = holen('WANCommonInterfaceConfig', 'wancommonifconfig1', 'X_AVM-DE_GetOnlineMonitor',
+              '<NewSyncGroupIndex>0</NewSyncGroupIndex>')
+
+    def reihe(feld):
+        return [int(x) for x in m.get(feld, '').split(',') if x.strip()]
+
+    down, up = reihe('Newds_current_bps'), reihe('Newus_current_bps')
+    if not down or not up:
+        raise ValueError('Online-Monitor ohne Messwerte')
+    ppp = 'WANPPPConnection' in holen('Layer3Forwarding', 'layer3forwarding',
+                                      'GetDefaultConnectionService').get('NewDefaultConnectionService', '')
+    status = holen(*(('WANPPPConnection', 'wanpppconn1') if ppp else ('WANIPConnection', 'wanipconnection1')),
+                   'GetStatusInfo').get('NewConnectionStatus')
+    return {'sync_groups': [{'ds_bps_curr': down, 'ds_mc_bps_curr': reihe('Newmc_current_bps'),
+                             'us_default_bps_curr': up,
+                             'downstream': int(m.get('Newmax_ds') or 0) * 8, 'upstream': int(m.get('Newmax_us') or 0) * 8}],
+            'connections': [{'connected': status == 'Connected'}], 'sampling_interval': 5000}
+
+
 def lies_netz(*, cpu_pruefen=True, geraete_lesen=_netdev_stand):
     """Internet-Leitung (Online-Monitor) + Netzgeraete der Master-Box, nur lesend. None bei Fehler."""
     ip = C['master_ip']
@@ -575,7 +604,7 @@ def lies_netz(*, cpu_pruefen=True, geraete_lesen=_netdev_stand):
         m = _mitschnitt[0]
         if m is not None and cpu_pruefen:
             m.cpu_pruefen()  # auch wenn netMoni oder netDev ausfaellt
-        mon = _data_lua(ip, 'netMoni', {'xhr': 1, 'lang': 'de', 'useajax': 1, 'no_sidrenew': ''})
+        mon = _online_monitor(ip)
         try:
             dev = geraete_lesen(ip)
         except Exception as e:

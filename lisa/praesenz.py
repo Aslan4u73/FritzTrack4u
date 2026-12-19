@@ -367,7 +367,8 @@ def netz_auswerten(netmoni, netdev, geraete_cfg, jetzt=None, verkehr=None):
             "down_mbit": d0, "up_mbit": u0, "down_max_mbit": down_max, "up_max_mbit": up_max,
             "down_pct": round(100 * d0 / down_max, 1) if d0 is not None and down_max else None,
             "up_pct": round(100 * u0 / up_max, 1) if u0 is not None and up_max else None,
-            "gast_down_mbit": _mbit((_reihe(sg.get("ds_guest_bps_curr")) or [0])[0]),
+            # TR-064 weist das Gastnetz nicht getrennt aus -> unbekannt statt 0
+            "gast_down_mbit": _mbit((_reihe(sg["ds_guest_bps_curr"]) or [0])[0]) if "ds_guest_bps_curr" in sg else None,
             # aelteste zuerst, damit das Board von links nach rechts zeichnen kann
             "verlauf_down_mbit": [_mbit(x) for x in reversed(down)],
             "verlauf_up_mbit": [_mbit(x) for x in reversed(up)],
