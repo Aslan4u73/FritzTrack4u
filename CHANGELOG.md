@@ -3,6 +3,12 @@
 All notable changes to FritzTrack4U are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Changed
+- `SCHNITTSTELLE-BOARD.md` nennt TR-064 und den 5-s-Takt als Quelle der Internet-Leitung
+  statt der entfallenen Seite `netMoni`. Kein Code geändert.
+
 ## [0.6.2] - 2026-12-20
 
 ### Fixed

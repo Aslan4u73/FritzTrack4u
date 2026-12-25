@@ -89,8 +89,8 @@ nur im Heimnetz ausliefern, nie an fremde Anbieter.
 
 ## Block `netz`: Internet-Leitung und Netzgeräte (ab fritzgps 7.1 / Feed 0.3.0)
 
-Quelle: Master-Box, nur lesend (`data.lua` Online-Monitor `netMoni` + Heimnetzliste `netDev`), je Zyklus
-des Daemons (60 s, bei Bewegung 15 s, leeres Haus 300 s). HA-Sensor `sensor.fritzbox_personen_gps_internet_leitung`
+Quelle: Master-Box, nur lesend über TR-064 (`X_AVM-DE_GetOnlineMonitor` und Heimnetzliste), eigener Takt
+von 5 s (`netz_takt_s`). FRITZ!OS 8.51 liefert die frühere Seite `netMoni` nicht mehr. HA-Sensor `sensor.fritzbox_personen_gps_internet_leitung`
 (Zustand = aktueller Download in Mbit/s, alles Weitere in den Attributen). `praesenz_lesen.py` legt ihn als `netz` in den Feed:
 
 ```json
